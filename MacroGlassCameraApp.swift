@@ -407,8 +407,15 @@ final class MacroCameraManager: NSObject {
         stopGyroMonitoring()
         locationManager.stopUpdatingLocation()
         sessionQueue.async { [weak self] in
-            guard let self, self.session.isRunning else { return }
-            self.session.stopRunning()
+            guard let self else { return }
+            if let torchDev = self.resolveTorchDevice(), torchDev.torchMode != .off {
+                try? torchDev.lockForConfiguration()
+                torchDev.torchMode = .off
+                torchDev.unlockForConfiguration()
+            }
+            if self.session.isRunning {
+                self.session.stopRunning()
+            }
         }
     }
 
@@ -804,27 +811,53 @@ final class MacroCameraManager: NSObject {
         isAutoTorchEnabled = nextEnabled
         if nextEnabled {
             lastTorchAdjustTime = 0
-            adjustAutoTorch(forBrightnessPercent: histogram.meanBrightnessPercent, forceImmediate: true)
+            let iso = videoDevice?.iso ?? 100
+            adjustAutoTorch(histogram: histogram, iso: iso, forceImmediate: true)
         } else {
             applyTorchLevel(0.0)
         }
     }
 
+    /// Находит модуль, управляющий светодиодной вспышкой (на Ultra Wide iPhone часто нужен fallback на основной модуль)
+    private func resolveTorchDevice() -> AVCaptureDevice? {
+        if let current = videoDevice, current.hasTorch, current.isTorchAvailable {
+            return current
+        }
+        if let wide = devicesByLens[.wide], wide.hasTorch, wide.isTorchAvailable {
+            return wide
+        }
+        if let fallback = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
+           fallback.hasTorch, fallback.isTorchAvailable {
+            return fallback
+        }
+        if let anyBack = AVCaptureDevice.default(for: .video), anyBack.hasTorch, anyBack.isTorchAvailable {
+            return anyBack
+        }
+        return nil
+    }
+
     private func applyTorchLevel(_ level: Float) {
-        let clamped = min(max(level, 0.0), 1.0)
+        // Жёсткое ограничение диапазона: либо выкл (0), либо мягкая подсветка 10%–50% без пересвета
+        let clamped: Float = level < 0.09 ? 0.0 : min(max(level, 0.10), 0.50)
         sessionQueue.async { [weak self] in
-            guard let self, let device = self.videoDevice, device.hasTorch else { return }
+            guard let self, let device = self.resolveTorchDevice() else {
+                DispatchQueue.main.async {
+                    self?.isTorchOn = false
+                    self?.currentTorchLevel = 0.0
+                }
+                return
+            }
             do {
                 try device.lockForConfiguration()
-                if clamped >= 0.05 {
+                if clamped >= 0.10 {
                     try device.setTorchModeOn(level: clamped)
                 } else {
                     device.torchMode = .off
                 }
                 device.unlockForConfiguration()
                 DispatchQueue.main.async {
-                    self.currentTorchLevel = clamped >= 0.05 ? clamped : 0.0
-                    self.isTorchOn = clamped >= 0.05
+                    self.currentTorchLevel = clamped
+                    self.isTorchOn = clamped >= 0.10
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -835,44 +868,56 @@ final class MacroCameraManager: NSObject {
         }
     }
 
-    /// Автоматическая регулировка интенсивности подсветки по яркости гистограммы с гистерезисом без мерцания
-    private func adjustAutoTorch(forBrightnessPercent brightness: Int, forceImmediate: Bool = false) {
+    /// Умная подсветка 10%–50% по гистограмме + ISO с жёсткой защитой от пересвета
+    private func adjustAutoTorch(histogram data: HistogramData, iso: Float, forceImmediate: Bool = false) {
         guard isAutoTorchEnabled else { return }
         let now = CFAbsoluteTimeGetCurrent()
-        if !forceImmediate && (now - lastTorchAdjustTime < 0.35) { return }
+        if !forceImmediate && (now - lastTorchAdjustTime < 0.30) { return }
         lastTorchAdjustTime = now
 
         let current = currentTorchLevel
-        var target = current
+        let brightness = data.meanBrightnessPercent
+        let shadowClip = data.shadowClipRatio
+        let highlightClip = data.highlightClipRatio
 
-        if forceImmediate {
-            // Первичная оценка освещенности при включении кнопки
-            if brightness >= 52 {
-                target = 0.0
-            } else if brightness <= 14 {
-                target = 1.0
-            } else if brightness <= 26 {
-                target = 0.75
-            } else if brightness <= 38 {
-                target = 0.48
-            } else {
-                target = 0.25
-            }
-        } else {
-            // Плавная подстройка с зоной нечувствительности (44%..60%), чтобы свет не «мигал»
-            if brightness < 44 {
-                let deficit = Float(46 - brightness) / 46.0
-                let step = max(0.08, deficit * 0.38)
-                target = min(1.0, max(current, 0.12) + step)
-            } else if brightness > 60 && current > 0.0 {
-                let excess = Float(brightness - 58) / 42.0
-                let step = max(0.07, excess * 0.28)
-                target = max(0.0, current - step)
-                if target < 0.08 { target = 0.0 }
-            }
+        // 1. Главный приоритет — защита от пересвета по гистограмме!
+        if highlightClip > 0.02 || brightness > 70 {
+            let reduced = current - 0.08
+            applyTorchLevel(reduced < 0.10 ? 0.0 : reduced)
+            return
         }
 
-        if abs(target - current) >= 0.05 || (target == 0.0 && current > 0.0) {
+        // 2. Оценка нехватки света: гистограмма (яркость + провал теней) + реальное ISO камеры
+        let histDarkness = max(0.0, Float(48 - brightness) / 48.0) + min(shadowClip * 2.5, 0.35)
+        let isoDarkness = min(max((iso - 350.0) / 1150.0, 0.0), 1.0)
+        let combinedDarkness = min(max(histDarkness, isoDarkness * 0.85), 1.0)
+
+        let needsLight = (brightness < 44) || (shadowClip > 0.06) || (iso >= 520) || (combinedDarkness >= 0.16)
+        let isPlentyBright = (brightness >= 58) && (iso < 320) && (shadowClip < 0.03)
+
+        var target = current
+
+        if needsLight && highlightClip <= 0.012 {
+            // Масштабируем нехватку света строго в диапазон 10%..50% (0.10...0.50)
+            let norm = min(max((combinedDarkness - 0.14) / 0.72, 0.0), 1.0)
+            let desired = 0.10 + norm * 0.40 // 0.10 (10%) ... 0.50 (50%)
+
+            if forceImmediate || current < 0.10 {
+                target = desired
+            } else {
+                // Плавный шаг без скачков и мерцания
+                let delta = desired - current
+                if abs(delta) >= 0.04 {
+                    target = current + max(-0.06, min(0.06, delta))
+                }
+            }
+            target = min(max(target, 0.10), 0.50)
+        } else if isPlentyBright && current >= 0.10 {
+            let reduced = current - 0.07
+            target = reduced < 0.10 ? 0.0 : reduced
+        }
+
+        if abs(target - current) >= 0.03 || (target == 0.0 && current > 0.0) || (forceImmediate && target >= 0.10) {
             applyTorchLevel(target)
         }
     }
@@ -1201,10 +1246,11 @@ extension MacroCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             highlightClipRatio: highlightRatio,
             meanBrightnessPercent: meanBright
         )
+        let currentISO = self.videoDevice?.iso ?? 100
         DispatchQueue.main.async {
             self.histogram = result
             if self.isAutoTorchEnabled {
-                self.adjustAutoTorch(forBrightnessPercent: meanBright)
+                self.adjustAutoTorch(histogram: result, iso: currentISO)
             }
         }
     }
@@ -1997,11 +2043,11 @@ struct MacroCameraView: View {
                                 .foregroundStyle(camera.isAutoTorchEnabled ? .yellow : .white)
                                 .frame(width: 42, height: 42)
 
-                            if camera.isAutoTorchEnabled && camera.currentTorchLevel > 0.05 {
-                                Text("\(Int(round(camera.currentTorchLevel * 100)))%")
+                            if camera.isAutoTorchEnabled {
+                                Text(camera.currentTorchLevel >= 0.10 ? "\(Int(round(camera.currentTorchLevel * 100)))%" : "A")
                                     .font(.system(size: 7.5, weight: .heavy).monospacedDigit())
                                     .foregroundStyle(.black)
-                                    .padding(.horizontal, 3)
+                                    .padding(.horizontal, 3.5)
                                     .padding(.vertical, 0.5)
                                     .background(Color.yellow, in: Capsule())
                                     .offset(x: 2, y: 1)

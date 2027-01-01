@@ -1,0 +1,22 @@
+name: MacroGlassCamera
+options:
+  bundleIdPrefix: com.macroglass
+  deploymentTarget:
+    iOS: "18.0"
+targets:
+  MacroGlassCamera:
+    type: application
+    platform: iOS
+    sources:
+      - path: MacroGlassCameraApp.swift
+    info:
+      path: Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.macroglass.camera
+        PRODUCT_NAME: MacroGlassCamera
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        CODE_SIGN_IDENTITY: ""

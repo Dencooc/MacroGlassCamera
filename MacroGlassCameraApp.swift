@@ -6,6 +6,7 @@ import Accelerate
 import CoreImage
 import CoreMotion
 import CoreLocation
+import Vision
 import UIKit
 
 // MARK: - Точка входа приложения
@@ -48,6 +49,68 @@ enum CaptureEffectStyle: String, CaseIterable, Identifiable {
         switch self {
         case .edgeWave: return "Цветное свечение по краям экрана"
         case .liquidDrop: return "Весь снимок сворачивается в пузырь жидкого стекла и уходит в левый нижний угол"
+        }
+    }
+}
+
+enum FocusPeakingColor: String, CaseIterable, Identifiable {
+    case cyan = "Циан"
+    case yellow = "Жёлтый"
+    case red = "Красный"
+
+    var id: String { rawValue }
+
+    var swiftUIColor: Color {
+        switch self {
+        case .cyan: return .cyan
+        case .yellow: return .yellow
+        case .red: return .red
+        }
+    }
+
+    var rgbComponents: (CGFloat, CGFloat, CGFloat) {
+        switch self {
+        case .cyan: return (0.0, 0.95, 1.0)
+        case .yellow: return (1.0, 0.92, 0.15)
+        case .red: return (1.0, 0.22, 0.22)
+        }
+    }
+}
+
+enum FocusStackStage: Equatable {
+    case idle
+    case capturing(current: Int, total: Int)
+    case aligning(current: Int, total: Int)
+    case merging(current: Int, total: Int)
+
+    var isActive: Bool {
+        if case .idle = self { return false }
+        return true
+    }
+
+    var title: String {
+        switch self {
+        case .idle:
+            return ""
+        case .capturing(let cur, let total):
+            return "Съёмка стека: \(cur) из \(total)"
+        case .aligning(let cur, let total):
+            return "Выравнивание (Vision): \(cur)/\(total)"
+        case .merging(let cur, let total):
+            return "Слияние резкости: \(cur)/\(total)"
+        }
+    }
+
+    var progress: Double {
+        switch self {
+        case .idle:
+            return 0
+        case .capturing(let cur, let total):
+            return (Double(cur) / Double(max(total, 1))) * 0.45
+        case .aligning(let cur, let total):
+            return 0.45 + (Double(cur) / Double(max(total, 1))) * 0.25
+        case .merging(let cur, let total):
+            return 0.70 + (Double(cur) / Double(max(total, 1))) * 0.30
         }
     }
 }
@@ -138,6 +201,8 @@ struct CapturedMacroPhoto: Identifiable, Equatable {
     let lensLabel: String
     let aspectRatioLabel: String
     let location: CLLocation?
+    var beforeImage: UIImage? = nil
+    var stackSummary: String? = nil
 
     static func == (lhs: CapturedMacroPhoto, rhs: CapturedMacroPhoto) -> Bool {
         lhs.id == rhs.id && lhs.assetLocalIdentifier == rhs.assetLocalIdentifier
@@ -318,6 +383,23 @@ final class MacroCameraManager: NSObject {
     var histogramEnabled: Bool = true
     var histogram = HistogramData()
 
+    // Focus Peaking (подсветка зоны резкости в реальном времени)
+    var focusPeakingEnabled: Bool = false
+    var focusPeakingColor: FocusPeakingColor = .cyan
+    var peakingImage: CGImage? = nil
+
+    // Focus Stacking (A -> B серийная съемка + выравнивание Vision + слияние Accelerate)
+    var isFocusStackMode: Bool = false
+    var stackPointA: Float? = nil
+    var stackPointB: Float? = nil
+    var stackFrameCount: Int = 8
+    var stackStage: FocusStackStage = .idle
+
+    var canStartFocusStack: Bool {
+        guard let a = stackPointA, let b = stackPointB else { return false }
+        return abs(b - a) >= 0.01 && !stackStage.isActive && !isCapturing && !isSwitchingLens
+    }
+
     var minimumFocusDistanceMM: Int?
     var isMacroSupported: Bool = false
     var activeLensName: String = "Определение камеры..."
@@ -360,7 +442,16 @@ final class MacroCameraManager: NSObject {
     private var cached12MPDims: CMVideoDimensions?
     private var cached48MPDims: CMVideoDimensions?
     private var lastHistogramTime: CFAbsoluteTime = 0
+    private var lastPeakingTime: CFAbsoluteTime = 0
     private var pendingCaptureAspectRatio: AspectRatioOption = .ratio4x3
+
+    // Внутреннее состояние серийной съемки стека
+    private var isCapturingStackSequence: Bool = false
+    private var stackCancelled: Bool = false
+    private var stackTargetPositions: [Float] = []
+    private var stackCurrentIndex: Int = 0
+    private var stackCapturedFrames: [UIImage] = []
+    private var stackAspectRatioSnapshot: AspectRatioOption = .ratio4x3
     private var smoothedRotationRate: Double = 0.0
     private var isConfigured = false
 
@@ -962,6 +1053,535 @@ final class MacroCameraManager: NSObject {
         }
     }
 
+    // MARK: - Focus Stacking (A -> B) + Выравнивание (Vision) + Слияние резкости (Accelerate)
+
+    func setStackPointA() {
+        stackPointA = lensPosition
+        if focusMode != .manual {
+            setManualLensPosition(lensPosition)
+        }
+    }
+
+    func setStackPointB() {
+        stackPointB = lensPosition
+        if focusMode != .manual {
+            setManualLensPosition(lensPosition)
+        }
+    }
+
+    func cycleStackFrameCount() {
+        let options = [5, 8, 12, 15]
+        if let idx = options.firstIndex(of: stackFrameCount) {
+            stackFrameCount = options[(idx + 1) % options.count]
+        } else {
+            stackFrameCount = 8
+        }
+    }
+
+    func cancelFocusStack() {
+        stackCancelled = true
+        isCapturingStackSequence = false
+        stackCapturedFrames.removeAll()
+        stackTargetPositions.removeAll()
+        DispatchQueue.main.async {
+            self.stackStage = .idle
+            self.isCapturing = false
+        }
+        unlockExposureAndWB()
+    }
+
+    func startFocusStackCapture() {
+        guard let a = stackPointA, let b = stackPointB else {
+            statusMessage = "Задайте точки A и B ползунком фокуса."
+            return
+        }
+        guard abs(b - a) >= 0.01 else {
+            statusMessage = "Точки A и B слишком близко — разведите их ползунком."
+            return
+        }
+        guard !isCapturing, !isSwitchingLens, !stackStage.isActive else { return }
+
+        let total = max(3, min(stackFrameCount, 15))
+        var positions: [Float] = []
+        for i in 0..<total {
+            let t = Float(i) / Float(total - 1)
+            positions.append(a + (b - a) * t)
+        }
+
+        statusMessage = nil
+        isCapturing = true
+        isCapturingStackSequence = true
+        stackCancelled = false
+        stackTargetPositions = positions
+        stackCurrentIndex = 0
+        stackCapturedFrames.removeAll(keepingCapacity: true)
+        stackAspectRatioSnapshot = aspectRatio
+        stackStage = .capturing(current: 1, total: total)
+
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.videoDevice else {
+                self?.cancelFocusStack()
+                return
+            }
+            // Фиксируем экспозицию и баланс белого на время всей серии
+            do {
+                try device.lockForConfiguration()
+                if device.isExposureModeSupported(.locked) {
+                    device.exposureMode = .locked
+                }
+                if device.isWhiteBalanceModeSupported(.locked) {
+                    device.whiteBalanceMode = .locked
+                }
+                device.unlockForConfiguration()
+            } catch {}
+
+            self.captureNextStackFrameOnQueue()
+        }
+    }
+
+    private func unlockExposureAndWB() {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.videoDevice else { return }
+            do {
+                try device.lockForConfiguration()
+                if device.isExposureModeSupported(.continuousAutoExposure) {
+                    device.exposureMode = .continuousAutoExposure
+                }
+                if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                    device.whiteBalanceMode = .continuousAutoWhiteBalance
+                }
+                device.unlockForConfiguration()
+            } catch {}
+        }
+    }
+
+    private func captureNextStackFrameOnQueue() {
+        guard !stackCancelled, isCapturingStackSequence else { return }
+        guard stackCurrentIndex < stackTargetPositions.count, let device = videoDevice else {
+            finishStackCaptureAndMerge()
+            return
+        }
+
+        let targetPos = stackTargetPositions[stackCurrentIndex]
+        let stepHuman = stackCurrentIndex + 1
+        let total = stackTargetPositions.count
+
+        DispatchQueue.main.async {
+            self.lensPosition = targetPos
+            self.focusMode = .manual
+            self.stackStage = .capturing(current: stepHuman, total: total)
+        }
+
+        do {
+            try device.lockForConfiguration()
+            if device.isFocusModeSupported(.locked) {
+                device.setFocusModeLocked(lensPosition: targetPos) { [weak self] _ in
+                    guard let self else { return }
+                    // Даём приводу объектива 130 мс на физическую стабилизацию линзы
+                    self.sessionQueue.asyncAfter(deadline: .now() + 0.13) { [weak self] in
+                        guard let self, !self.stackCancelled, self.isCapturingStackSequence else { return }
+                        let settings: AVCapturePhotoSettings
+                        if self.photoOutput.availablePhotoCodecTypes.contains(.hevc) {
+                            settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
+                        } else {
+                            settings = AVCapturePhotoSettings()
+                        }
+                        if let dims12 = self.cached12MPDims {
+                            let maxAllowed = self.photoOutput.maxPhotoDimensions
+                            if Int(dims12.width) <= Int(maxAllowed.width) && Int(dims12.height) <= Int(maxAllowed.height) {
+                                settings.maxPhotoDimensions = dims12
+                            }
+                        }
+                        settings.photoQualityPrioritization = .balanced
+                        self.photoOutput.capturePhoto(with: settings, delegate: self)
+                    }
+                }
+            }
+            device.unlockForConfiguration()
+        } catch {
+            cancelFocusStack()
+        }
+    }
+
+    private func finishStackCaptureAndMerge() {
+        isCapturingStackSequence = false
+        unlockExposureAndWB()
+
+        let frames = stackCapturedFrames
+        stackCapturedFrames.removeAll()
+        let ratio = stackAspectRatioSnapshot
+        let pointA = stackPointA ?? 0
+        let pointB = stackPointB ?? 1
+        let capturedLoc = locationAuthorized ? currentLocation : nil
+        let lensTitle = activeLens.fullTitle(teleZoom: telephotoZoomMultiplier)
+        let lensShort = activeLens.shortLabel(teleZoom: telephotoZoomMultiplier)
+
+        guard frames.count >= 2, !stackCancelled else {
+            DispatchQueue.main.async {
+                self.stackStage = .idle
+                self.isCapturing = false
+            }
+            return
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let mergedResult = self.alignAndMergeFocusStack(frames: frames)
+
+            guard let (mergedImage, referenceSingle) = mergedResult, !self.stackCancelled else {
+                DispatchQueue.main.async {
+                    self.stackStage = .idle
+                    self.isCapturing = false
+                    if !self.stackCancelled {
+                        self.statusMessage = "Не удалось собрать стек фокуса."
+                    }
+                }
+                return
+            }
+
+            // Применяем выбранное соотношение сторон и кодируем в HEIC/JPEG
+            guard let rawHEIC = self.encodeImageToHEICOrJPEG(mergedImage) else {
+                DispatchQueue.main.async {
+                    self.stackStage = .idle
+                    self.isCapturing = false
+                }
+                return
+            }
+
+            let cropped = self.cropHEICDataIfNeeded(rawHEIC, to: ratio)
+            let finalData = cropped.0
+            let finalImage = cropped.1 ?? mergedImage
+
+            // Обрезаем и «До»-кадр под то же соотношение сторон для честного сравнения До/После
+            var finalBefore = referenceSingle
+            if ratio != .ratio4x3, let refData = self.encodeImageToHEICOrJPEG(referenceSingle) {
+                let refCropped = self.cropHEICDataIfNeeded(refData, to: ratio)
+                if let img = refCropped.1 {
+                    finalBefore = img
+                }
+            }
+
+            let pixelW = Int(round(finalImage.size.width * finalImage.scale))
+            let pixelH = Int(round(finalImage.size.height * finalImage.scale))
+            let exactMP = Double(pixelW * pixelH) / 1_000_000.0
+            let mpFormatted = String(format: "%.1f МП", exactMP)
+            let dimsFormatted = "\(pixelW) × \(pixelH) px"
+            let summary = "Стек \(frames.count) кадров (A \(String(format: "%.2f", pointA)) → B \(String(format: "%.2f", pointB)))"
+            let focusLabel = "\(lensShort) • СТЕК \(frames.count) • \(ratio.rawValue)"
+
+            let item = CapturedMacroPhoto(
+                image: finalImage,
+                assetLocalIdentifier: nil,
+                capturedAt: Date(),
+                focusInfo: focusLabel,
+                megapixelsText: mpFormatted,
+                pixelDimensionsText: dimsFormatted,
+                formatName: "HEIC (Focus Stack)",
+                lensLabel: lensTitle,
+                aspectRatioLabel: ratio.rawValue,
+                location: capturedLoc,
+                beforeImage: finalBefore,
+                stackSummary: summary
+            )
+
+            DispatchQueue.main.async {
+                self.capturedPhotos.insert(item, at: 0)
+                if self.capturedPhotos.count > 20 {
+                    self.capturedPhotos.removeLast()
+                }
+                self.lastCaptureEventID = item.id
+                self.stackStage = .idle
+                self.isCapturing = false
+            }
+            self.saveToPhotoLibrary(finalData, photoID: item.id, location: capturedLoc)
+        }
+    }
+
+    private func encodeImageToHEICOrJPEG(_ image: UIImage) -> Data? {
+        guard let cg = image.cgImage else { return image.jpegData(compressionQuality: 0.94) }
+        let ci = CIImage(cgImage: cg)
+        let cs = cg.colorSpace ?? CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        if let heif = ciContext.heifRepresentation(of: ci, format: .RGBA8, colorSpace: cs, options: [:]) {
+            return heif
+        }
+        return image.jpegData(compressionQuality: 0.94)
+    }
+
+    private func normalizedCGImage(from image: UIImage, maxLongEdge: CGFloat) -> CGImage? {
+        let origW = image.size.width * image.scale
+        let origH = image.size.height * image.scale
+        let longEdge = max(origW, origH)
+        let scaleFactor = longEdge > maxLongEdge ? (maxLongEdge / longEdge) : 1.0
+        let targetW = max(1, Int(round(origW * scaleFactor)))
+        let targetH = max(1, Int(round(origH * scaleFactor)))
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: targetW, height: targetH), format: format)
+        let rendered = renderer.image { _ in
+            image.draw(in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+        }
+        return rendered.cgImage
+    }
+
+    /// Выравнивает кадры через Vision (гомография / сдвиг) и объединяет резкие области через Лапласиан (Accelerate vImage)
+    private func alignAndMergeFocusStack(frames: [UIImage]) -> (UIImage, UIImage)? {
+        let total = frames.count
+        let refIndex = total / 2
+        let maxEdge: CGFloat = 2200
+
+        guard let refCG = normalizedCGImage(from: frames[refIndex], maxLongEdge: maxEdge) else { return nil }
+        let width = refCG.width
+        let height = refCG.height
+        let pixelCount = width * height
+        let referenceUIImage = UIImage(cgImage: refCG)
+        let refCI = CIImage(cgImage: refCG)
+        let refExtent = refCI.extent
+
+        // Потоковые накопители для слияния резкости (минимум памяти — в RAM только один кадр за раз)
+        var sumR = [Float](repeating: 0, count: pixelCount)
+        var sumG = [Float](repeating: 0, count: pixelCount)
+        var sumB = [Float](repeating: 0, count: pixelCount)
+        var sumW = [Float](repeating: 1e-6, count: pixelCount)
+
+        var rgbaBytes = [UInt8](repeating: 0, count: pixelCount * 4)
+        var rPlane = [Float](repeating: 0, count: pixelCount)
+        var gPlane = [Float](repeating: 0, count: pixelCount)
+        var bPlane = [Float](repeating: 0, count: pixelCount)
+        var lumaPlane = [Float](repeating: 0, count: pixelCount)
+        var laplacianPlane = [Float](repeating: 0, count: pixelCount)
+        var energyPlane = [Float](repeating: 0, count: pixelCount)
+        var tempW1 = [Float](repeating: 0, count: pixelCount)
+        var weightPlane = [Float](repeating: 0, count: pixelCount)
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        var lapKernel: [Float] = [
+            0, -1, 0,
+            -1, 4, -1,
+            0, -1, 0
+        ]
+
+        for i in 0..<total {
+            if stackCancelled { return nil }
+
+            autoreleasepool {
+                DispatchQueue.main.async {
+                    self.stackStage = .aligning(current: i + 1, total: total)
+                }
+
+                let alignedCG: CGImage
+                if i == refIndex {
+                    alignedCG = refCG
+                } else if let srcCG = normalizedCGImage(from: frames[i], maxLongEdge: maxEdge) {
+                    alignedCG = alignFrame(srcCG, toReference: refCG, refExtent: refExtent) ?? srcCG
+                } else {
+                    alignedCG = refCG
+                }
+
+                DispatchQueue.main.async {
+                    self.stackStage = .merging(current: i + 1, total: total)
+                }
+
+                // Рендерим выровненный кадр в RGBA8-буфер
+                rgbaBytes.withUnsafeMutableBytes { rawBuf in
+                    if let ctx = CGContext(
+                        data: rawBuf.baseAddress,
+                        width: width,
+                        height: height,
+                        bitsPerComponent: 8,
+                        bytesPerRow: width * 4,
+                        space: colorSpace,
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                    ) {
+                        ctx.draw(alignedCG, in: CGRect(x: 0, y: 0, width: width, height: height))
+                    }
+                }
+
+                // Извлекаем каналы R, G, B и яркость Luma (векторно через vDSP)
+                rgbaBytes.withUnsafeBufferPointer { srcPtr in
+                    guard let base = srcPtr.baseAddress else { return }
+                    vDSP_vfltu8(base, 4, &rPlane, 1, vDSP_Length(pixelCount))
+                    vDSP_vfltu8(base.advanced(by: 1), 4, &gPlane, 1, vDSP_Length(pixelCount))
+                    vDSP_vfltu8(base.advanced(by: 2), 4, &bPlane, 1, vDSP_Length(pixelCount))
+                }
+
+                var cR: Float = 0.299
+                var cG: Float = 0.587
+                var cB: Float = 0.114
+                lumaPlane.withUnsafeMutableBufferPointer { lumaPtr in
+                    guard let lp = lumaPtr.baseAddress else { return }
+                    vDSP_vsmul(rPlane, 1, &cR, lp, 1, vDSP_Length(pixelCount))
+                    vDSP_vsma(gPlane, 1, &cG, lp, 1, lp, 1, vDSP_Length(pixelCount))
+                    vDSP_vsma(bPlane, 1, &cB, lp, 1, lp, 1, vDSP_Length(pixelCount))
+                }
+
+                // 1. Фильтр Лапласа (3x3) -> локальная карта высокочастотной резкости
+                lumaPlane.withUnsafeMutableBufferPointer { lumaPtr in
+                    laplacianPlane.withUnsafeMutableBufferPointer { lapPtr in
+                        var srcBuf = vImage_Buffer(
+                            data: lumaPtr.baseAddress,
+                            height: vImagePixelCount(height),
+                            width: vImagePixelCount(width),
+                            rowBytes: width * MemoryLayout<Float>.stride
+                        )
+                        var dstBuf = vImage_Buffer(
+                            data: lapPtr.baseAddress,
+                            height: vImagePixelCount(height),
+                            width: vImagePixelCount(width),
+                            rowBytes: width * MemoryLayout<Float>.stride
+                        )
+                        vImageConvolve_PlanarF(
+                            &srcBuf,
+                            &dstBuf,
+                            nil,
+                            0,
+                            0,
+                            &lapKernel,
+                            3,
+                            3,
+                            0,
+                            vImage_Flags(kvImageEdgeExtend)
+                        )
+                    }
+                }
+
+                // 2. Модуль Лапласиана + сглаживание 9x9 для мягких швов без ореолов
+                laplacianPlane.withUnsafeMutableBufferPointer { ptr in
+                    guard let p = ptr.baseAddress else { return }
+                    vDSP_vabs(p, 1, p, 1, vDSP_Length(pixelCount))
+                }
+
+                laplacianPlane.withUnsafeMutableBufferPointer { lapPtr in
+                    energyPlane.withUnsafeMutableBufferPointer { enPtr in
+                        var srcBuf = vImage_Buffer(
+                            data: lapPtr.baseAddress,
+                            height: vImagePixelCount(height),
+                            width: vImagePixelCount(width),
+                            rowBytes: width * MemoryLayout<Float>.stride
+                        )
+                        var dstBuf = vImage_Buffer(
+                            data: enPtr.baseAddress,
+                            height: vImagePixelCount(height),
+                            width: vImagePixelCount(width),
+                            rowBytes: width * MemoryLayout<Float>.stride
+                        )
+                        vImageBoxConvolve_PlanarF(
+                            &srcBuf,
+                            &dstBuf,
+                            nil,
+                            0,
+                            0,
+                            9,
+                            9,
+                            0,
+                            vImage_Flags(kvImageEdgeExtend)
+                        )
+                    }
+                }
+
+                // 3. Возводим энергию резкости в 4-ю степень (w = (energy + 0.05)^4), чтобы побеждал максимально резкий кадр
+                var eps: Float = 0.05
+                vDSP_vsadd(energyPlane, 1, &eps, &tempW1, 1, vDSP_Length(pixelCount))
+                tempW1.withUnsafeMutableBufferPointer { tPtr in
+                    weightPlane.withUnsafeMutableBufferPointer { wPtr in
+                        guard let tp = tPtr.baseAddress, let wp = wPtr.baseAddress else { return }
+                        vDSP_vmul(tp, 1, tp, 1, wp, 1, vDSP_Length(pixelCount))
+                        vDSP_vmul(wp, 1, wp, 1, wp, 1, vDSP_Length(pixelCount))
+                    }
+                }
+
+                // 4. Накапливаем взвешенный цвет
+                sumR.withUnsafeMutableBufferPointer { ptr in
+                    guard let p = ptr.baseAddress else { return }
+                    vDSP_vma(rPlane, 1, weightPlane, 1, p, 1, p, 1, vDSP_Length(pixelCount))
+                }
+                sumG.withUnsafeMutableBufferPointer { ptr in
+                    guard let p = ptr.baseAddress else { return }
+                    vDSP_vma(gPlane, 1, weightPlane, 1, p, 1, p, 1, vDSP_Length(pixelCount))
+                }
+                sumB.withUnsafeMutableBufferPointer { ptr in
+                    guard let p = ptr.baseAddress else { return }
+                    vDSP_vma(bPlane, 1, weightPlane, 1, p, 1, p, 1, vDSP_Length(pixelCount))
+                }
+                sumW.withUnsafeMutableBufferPointer { ptr in
+                    guard let p = ptr.baseAddress else { return }
+                    vDSP_vadd(p, 1, weightPlane, 1, p, 1, vDSP_Length(pixelCount))
+                }
+            }
+        }
+
+        // Нормализация: делим накопленные каналы на сумму весов и собираем итоговый CGImage
+        vDSP_vdiv(sumW, 1, sumR, 1, &rPlane, 1, vDSP_Length(pixelCount))
+        vDSP_vdiv(sumW, 1, sumG, 1, &gPlane, 1, vDSP_Length(pixelCount))
+        vDSP_vdiv(sumW, 1, sumB, 1, &bPlane, 1, vDSP_Length(pixelCount))
+
+        var lo: Float = 0
+        var hi: Float = 255
+        rPlane.withUnsafeMutableBufferPointer { ptr in
+            guard let p = ptr.baseAddress else { return }
+            vDSP_vclip(p, 1, &lo, &hi, p, 1, vDSP_Length(pixelCount))
+        }
+        gPlane.withUnsafeMutableBufferPointer { ptr in
+            guard let p = ptr.baseAddress else { return }
+            vDSP_vclip(p, 1, &lo, &hi, p, 1, vDSP_Length(pixelCount))
+        }
+        bPlane.withUnsafeMutableBufferPointer { ptr in
+            guard let p = ptr.baseAddress else { return }
+            vDSP_vclip(p, 1, &lo, &hi, p, 1, vDSP_Length(pixelCount))
+        }
+
+        var outBytes = [UInt8](repeating: 255, count: pixelCount * 4)
+        outBytes.withUnsafeMutableBufferPointer { dstPtr in
+            guard let base = dstPtr.baseAddress else { return }
+            vDSP_vfixu8(rPlane, 1, base, 4, vDSP_Length(pixelCount))
+            vDSP_vfixu8(gPlane, 1, base.advanced(by: 1), 4, vDSP_Length(pixelCount))
+            vDSP_vfixu8(bPlane, 1, base.advanced(by: 2), 4, vDSP_Length(pixelCount))
+        }
+
+        let outData = Data(outBytes)
+        guard let provider = CGDataProvider(data: outData as CFData),
+              let finalCG = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: width * 4,
+                space: colorSpace,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+              ) else {
+            return nil
+        }
+
+        return (UIImage(cgImage: finalCG), referenceUIImage)
+    }
+
+    private func alignFrame(_ floatingCG: CGImage, toReference refCG: CGImage, refExtent: CGRect) -> CGImage? {
+        let handler = VNImageRequestHandler(cgImage: floatingCG, options: [:])
+
+        // Сначала пробуем сдвиг (быстро и сверхнадёжно для макро без искажений перспективы)
+        let transReq = VNTranslationalImageRegistrationRequest(targetedCGImage: refCG)
+        if (try? handler.perform([transReq])) != nil,
+           let obs = transReq.results?.first {
+            let t = obs.alignmentTransform
+            // Отсекаем аномальные сдвиги (> 15% кадра), чтобы не испортить стек
+            if abs(t.tx) < refExtent.width * 0.15 && abs(t.ty) < refExtent.height * 0.15 {
+                let ci = CIImage(cgImage: floatingCG)
+                    .transformed(by: t)
+                    .clampedToExtent()
+                    .cropped(to: refExtent)
+                if let warped = ciContext.createCGImage(ci, from: refExtent) {
+                    return warped
+                }
+            }
+        }
+        return nil
+    }
+
     private func cropHEICDataIfNeeded(_ data: Data, to ratio: AspectRatioOption) -> (Data, UIImage?) {
         guard ratio != .ratio4x3,
               let baseCI = CIImage(data: data, options: [.applyOrientationProperty: true]) else {
@@ -1082,6 +1702,25 @@ extension MacroCameraManager: AVCapturePhotoCaptureDelegate {
         didFinishProcessingPhoto photo: AVCapturePhoto,
         error: Error?
     ) {
+        // Ветка серийной съёмки Focus Stacking
+        if isCapturingStackSequence {
+            if let error {
+                DispatchQueue.main.async {
+                    self.statusMessage = "Ошибка кадра стека: \(error.localizedDescription)"
+                }
+                cancelFocusStack()
+                return
+            }
+            if let data = photo.fileDataRepresentation(), let img = UIImage(data: data) {
+                stackCapturedFrames.append(img)
+            }
+            stackCurrentIndex += 1
+            sessionQueue.async { [weak self] in
+                self?.captureNextStackFrameOnQueue()
+            }
+            return
+        }
+
         defer {
             DispatchQueue.main.async {
                 self.isCapturing = false
@@ -1163,12 +1802,29 @@ extension MacroCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        guard histogramEnabled || isAutoTorchEnabled else { return }
-        let now = CFAbsoluteTimeGetCurrent()
-        guard now - lastHistogramTime >= 0.1 else { return }
-        lastHistogramTime = now
+        let needHistOrTorch = histogramEnabled || isAutoTorchEnabled
+        let needPeaking = focusPeakingEnabled
+        guard needHistOrTorch || needPeaking else { return }
 
+        let now = CFAbsoluteTimeGetCurrent()
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        // 1. Подсветка резкости (Focus Peaking) ~10 FPS на уменьшенном кадре GPU
+        if needPeaking && (now - lastPeakingTime >= 0.10) {
+            lastPeakingTime = now
+            if let peakingCG = computeFocusPeakingImage(from: pixelBuffer, color: focusPeakingColor) {
+                DispatchQueue.main.async {
+                    self.peakingImage = peakingCG
+                }
+            }
+        } else if !needPeaking && peakingImage != nil {
+            DispatchQueue.main.async {
+                self.peakingImage = nil
+            }
+        }
+
+        guard needHistOrTorch && (now - lastHistogramTime >= 0.10) else { return }
+        lastHistogramTime = now
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
@@ -1253,6 +1909,32 @@ extension MacroCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
                 self.adjustAutoTorch(histogram: result, iso: currentISO)
             }
         }
+    }
+
+    private func computeFocusPeakingImage(from pixelBuffer: CVPixelBuffer, color: FocusPeakingColor) -> CGImage? {
+        let baseCI = CIImage(cvPixelBuffer: pixelBuffer).oriented(.right)
+        let targetW: CGFloat = 360
+        let scale = targetW / max(baseCI.extent.width, 1)
+        let small = baseCI.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+
+        guard let edgesFilter = CIFilter(name: "CIEdges") else { return nil }
+        edgesFilter.setValue(small, forKey: kCIInputImageKey)
+        edgesFilter.setValue(6.5, forKey: kCIInputIntensityKey)
+        guard let edgesOut = edgesFilter.outputImage else { return nil }
+
+        // Оставляем только самые резкие грани и красим их в выбранный цвет (прозрачный фон для нерезких зон)
+        let (r, g, b) = color.rgbComponents
+        guard let matrixFilter = CIFilter(name: "CIColorMatrix") else { return nil }
+        matrixFilter.setValue(edgesOut, forKey: kCIInputImageKey)
+        matrixFilter.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputRVector")
+        matrixFilter.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputGVector")
+        matrixFilter.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputBVector")
+        // Альфа-канал пропорционален яркости контура минус порог (отсекает слабые/размытые грани)
+        matrixFilter.setValue(CIVector(x: 0.9, y: 1.5, z: 0.4, w: 0), forKey: "inputAVector")
+        matrixFilter.setValue(CIVector(x: r, y: g, z: b, w: -0.42), forKey: "inputBiasVector")
+
+        guard let tinted = matrixFilter.outputImage?.cropped(to: small.extent) else { return nil }
+        return ciContext.createCGImage(tinted, from: small.extent)
     }
 }
 
@@ -1762,6 +2444,8 @@ struct MinimalFocusSlider: View {
     @Binding var value: Float
     let isManualActive: Bool
     let uiStyle: CameraUIStyle
+    var stackPointA: Float? = nil
+    var stackPointB: Float? = nil
     let onDragChanged: (Float) -> Void
     let onDoubleTapResetAuto: () -> Void
 
@@ -1782,6 +2466,36 @@ struct MinimalFocusSlider: View {
                     .fill(isManualActive ? Color.yellow : Color.white.opacity(0.55))
                     .frame(width: max(clamped * trackWidth, 4), height: 5)
                     .padding(.leading, horizontalInset)
+
+                // Диапазон A -> B для Focus Stacking
+                if let a = stackPointA, let b = stackPointB {
+                    let lo = CGFloat(min(a, b))
+                    let hi = CGFloat(max(a, b))
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [.yellow, .cyan],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .frame(width: max((hi - lo) * trackWidth, 4), height: 7)
+                        .offset(x: horizontalInset + lo * trackWidth)
+                }
+
+                if let a = stackPointA {
+                    Capsule()
+                        .fill(Color.yellow)
+                        .frame(width: 4, height: 16)
+                        .position(x: horizontalInset + CGFloat(a) * trackWidth, y: geo.size.height / 2)
+                }
+
+                if let b = stackPointB {
+                    Capsule()
+                        .fill(Color.cyan)
+                        .frame(width: 4, height: 16)
+                        .position(x: horizontalInset + CGFloat(b) * trackWidth, y: geo.size.height / 2)
+                }
 
                 Circle()
                     .fill(isManualActive ? Color.yellow : Color.white.opacity(0.9))
@@ -1821,6 +2535,8 @@ struct MacroCameraView: View {
     @AppStorage("macro.show.histogram") private var showHistogram: Bool = true
     @AppStorage("macro.forced.stabilization") private var forcedStabilization: Bool = true
     @AppStorage("macro.capture.effect") private var captureEffectRaw: String = CaptureEffectStyle.edgeWave.rawValue
+    @AppStorage("macro.focus.peaking") private var focusPeakingEnabled: Bool = false
+    @AppStorage("macro.focus.peaking.color") private var peakingColorRaw: String = FocusPeakingColor.cyan.rawValue
 
     @State private var showSettings = false
     @State private var showPhotoViewer = false
@@ -1847,6 +2563,10 @@ struct MacroCameraView: View {
 
     private var captureEffect: CaptureEffectStyle {
         CaptureEffectStyle(rawValue: captureEffectRaw) ?? .edgeWave
+    }
+
+    private var peakingColor: FocusPeakingColor {
+        FocusPeakingColor(rawValue: peakingColorRaw) ?? .cyan
     }
 
     /// Цвет верхнего и нижнего градиентов: белый в покое, плавно переходит в красный пропорционально тряске
@@ -1881,6 +2601,15 @@ struct MacroCameraView: View {
                 }
             )
             .ignoresSafeArea()
+
+            // Подсветка резкости (Focus Peaking)
+            if focusPeakingEnabled, let peakingCG = camera.peakingImage {
+                Image(decorative: peakingCG, scale: 1.0)
+                    .resizable()
+                    .scaledToFill()
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            }
 
             AspectRatioMaskOverlay(aspectRatio: camera.aspectRatio)
 
@@ -1937,6 +2666,54 @@ struct MacroCameraView: View {
                     .allowsHitTesting(false)
             }
 
+            // Стеклянный прогресс сборки Focus Stacking по центру экрана
+            if camera.stackStage.isActive {
+                VStack(spacing: 14) {
+                    ZStack {
+                        Circle()
+                            .stroke(Color.white.opacity(0.22), lineWidth: 5)
+                            .frame(width: 66, height: 66)
+                        Circle()
+                            .trim(from: 0, to: camera.stackStage.progress)
+                            .stroke(
+                                LinearGradient(colors: [.yellow, .cyan], startPoint: .topLeading, endPoint: .bottomTrailing),
+                                style: StrokeStyle(lineWidth: 5, lineCap: .round)
+                            )
+                            .rotationEffect(.degrees(-90))
+                            .frame(width: 66, height: 66)
+                            .animation(.easeOut(duration: 0.25), value: camera.stackStage.progress)
+
+                        Text("\(Int(round(camera.stackStage.progress * 100)))%")
+                            .font(.subheadline.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                    }
+
+                    Text(camera.stackStage.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+
+                    if case .capturing = camera.stackStage {
+                        Button("Отмена") {
+                            camera.cancelFocusStack()
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(Color.red.opacity(0.18), in: Capsule())
+                    }
+                }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 20)
+                .adaptiveCameraGlass(
+                    style: uiStyle,
+                    in: RoundedRectangle(cornerRadius: 26, style: .continuous),
+                    interactive: false
+                )
+                .transition(.scale(scale: 0.85).combined(with: .opacity))
+            }
+
             if showShutterFlash {
                 Color.black.opacity(0.32)
                     .ignoresSafeArea()
@@ -1971,11 +2748,20 @@ struct MacroCameraView: View {
         }
         .onAppear {
             camera.histogramEnabled = showHistogram
+            camera.focusPeakingEnabled = focusPeakingEnabled
+            camera.focusPeakingColor = peakingColor
             camera.setStabilizationEnabled(forcedStabilization)
             camera.checkPermissionsAndStart()
         }
         .onChange(of: showHistogram) { _, newValue in
             camera.histogramEnabled = newValue
+        }
+        .onChange(of: focusPeakingEnabled) { _, newValue in
+            camera.focusPeakingEnabled = newValue
+            if !newValue { camera.peakingImage = nil }
+        }
+        .onChange(of: peakingColorRaw) { _, _ in
+            camera.focusPeakingColor = peakingColor
         }
         .onChange(of: forcedStabilization) { _, newValue in
             if !newValue {
@@ -2010,6 +2796,8 @@ struct MacroCameraView: View {
                 showHistogram: $showHistogram,
                 forcedStabilization: $forcedStabilization,
                 captureEffectRaw: $captureEffectRaw,
+                focusPeakingEnabled: $focusPeakingEnabled,
+                peakingColorRaw: $peakingColorRaw,
                 camera: camera
             )
             .presentationDetents([.medium, .large])
@@ -2032,6 +2820,28 @@ struct MacroCameraView: View {
                 Spacer()
 
                 HStack(spacing: 10) {
+                    // Кнопка режима Focus Stacking (стекинг фокуса A -> B)
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        withAnimation(.spring(duration: 0.35, bounce: 0.22)) {
+                            camera.isFocusStackMode.toggle()
+                            if camera.isFocusStackMode && !focusPeakingEnabled {
+                                focusPeakingEnabled = true
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "square.3.layers.3d")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(camera.isFocusStackMode ? .cyan : .white)
+                            .frame(width: 42, height: 42)
+                    }
+                    .adaptiveCameraGlass(
+                        style: uiStyle,
+                        in: Circle(),
+                        interactive: true,
+                        tint: camera.isFocusStackMode ? .cyan.opacity(0.32) : nil
+                    )
+
                     // Умная авто-вспышка (интенсивность зависит от яркости по гистограмме)
                     Button {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -2078,7 +2888,12 @@ struct MacroCameraView: View {
     // MARK: - Нижняя панель
 
     private var bottomControls: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 12) {
+            if !isCleanMode && camera.isFocusStackMode {
+                focusStackControlBar
+                    .transition(.scale(scale: 0.9, anchor: .bottom).combined(with: .opacity))
+            }
+
             if !isCleanMode {
                 HStack(spacing: 12) {
                     MinimalFocusSlider(
@@ -2088,6 +2903,8 @@ struct MacroCameraView: View {
                         ),
                         isManualActive: camera.focusMode == .manual,
                         uiStyle: uiStyle,
+                        stackPointA: camera.isFocusStackMode ? camera.stackPointA : nil,
+                        stackPointB: camera.isFocusStackMode ? camera.stackPointB : nil,
                         onDragChanged: { pos in
                             collapseBottomMenus()
                             focusIndicator = nil
@@ -2214,6 +3031,10 @@ struct MacroCameraView: View {
                             Text("\(sec)с")
                                 .font(.headline.weight(.bold).monospacedDigit())
                                 .foregroundStyle(.white)
+                        } else if camera.isFocusStackMode {
+                            Image(systemName: "square.3.layers.3d")
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(camera.canStartFocusStack ? .black : .gray)
                         }
                     }
                 }
@@ -2231,6 +3052,100 @@ struct MacroCameraView: View {
                 }
             }
             .frame(height: 64)
+        }
+    }
+
+    // MARK: - Панель управления Focus Stacking (Точка A -> Точка B)
+
+    private var focusStackControlBar: some View {
+        AdaptiveGlassContainer(style: uiStyle, spacing: 8) {
+            HStack(spacing: 8) {
+                // Точка A (ближний фокус)
+                Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    withAnimation(.spring(duration: 0.25)) {
+                        camera.setStackPointA()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("A")
+                            .font(.caption.weight(.heavy))
+                            .foregroundStyle(camera.stackPointA != nil ? .black : .yellow)
+                            .frame(width: 18, height: 18)
+                            .background(camera.stackPointA != nil ? Color.yellow : Color.yellow.opacity(0.22), in: Circle())
+                        Text(camera.stackPointA.map { String(format: "%.2f", $0) } ?? "Задать")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 36)
+                }
+                .adaptiveCameraGlass(
+                    style: uiStyle,
+                    in: Capsule(),
+                    interactive: true,
+                    tint: camera.stackPointA != nil ? .yellow.opacity(0.24) : nil
+                )
+
+                // Точка B (дальний фокус)
+                Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    withAnimation(.spring(duration: 0.25)) {
+                        camera.setStackPointB()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("B")
+                            .font(.caption.weight(.heavy))
+                            .foregroundStyle(camera.stackPointB != nil ? .black : .cyan)
+                            .frame(width: 18, height: 18)
+                            .background(camera.stackPointB != nil ? Color.cyan : Color.cyan.opacity(0.22), in: Circle())
+                        Text(camera.stackPointB.map { String(format: "%.2f", $0) } ?? "Задать")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 36)
+                }
+                .adaptiveCameraGlass(
+                    style: uiStyle,
+                    in: Capsule(),
+                    interactive: true,
+                    tint: camera.stackPointB != nil ? .cyan.opacity(0.24) : nil
+                )
+
+                Spacer(minLength: 2)
+
+                // Число кадров в стеке (5 / 8 / 12 / 15)
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    camera.cycleStackFrameCount()
+                } label: {
+                    Text("\(camera.stackFrameCount) кадр.")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .frame(height: 36)
+                }
+                .adaptiveCameraGlass(style: uiStyle, in: Capsule(), interactive: true)
+
+                // Быстрый переключатель Focus Peaking
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    focusPeakingEnabled.toggle()
+                } label: {
+                    Image(systemName: "scope")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(focusPeakingEnabled ? peakingColor.swiftUIColor : .white.opacity(0.75))
+                        .frame(width: 36, height: 36)
+                }
+                .adaptiveCameraGlass(
+                    style: uiStyle,
+                    in: Circle(),
+                    interactive: true,
+                    tint: focusPeakingEnabled ? peakingColor.swiftUIColor.opacity(0.25) : nil
+                )
+            }
         }
     }
 
@@ -2580,7 +3495,11 @@ struct MacroCameraView: View {
                 isShutterGlowing = false
             }
         }
-        camera.capturePhotoNow()
+        if camera.isFocusStackMode {
+            camera.startFocusStackCapture()
+        } else {
+            camera.capturePhotoNow()
+        }
     }
 }
 
@@ -2594,6 +3513,7 @@ struct PhotoViewerSheet: View {
     @State private var selectedID: UUID?
     @State private var isDeleting = false
     @State private var showPhotoInfo = false
+    @State private var showBeforeOriginal = false
 
     private var currentPhoto: CapturedMacroPhoto? {
         if let selectedID, let found = camera.capturedPhotos.first(where: { $0.id == selectedID }) {
@@ -2625,7 +3545,8 @@ struct PhotoViewerSheet: View {
                     set: { selectedID = $0 }
                 )) {
                     ForEach(camera.capturedPhotos) { item in
-                        ZoomableMacroImageView(image: item.image)
+                        let displayImage = (showBeforeOriginal && item.beforeImage != nil) ? item.beforeImage! : item.image
+                        ZoomableMacroImageView(image: displayImage)
                             .tag(Optional(item.id))
                     }
                 }
@@ -2687,12 +3608,36 @@ struct PhotoViewerSheet: View {
                 if let currentPhoto {
                     AdaptiveGlassContainer(style: uiStyle, spacing: 16) {
                         HStack(spacing: 16) {
-                            Text("Двойной тап или щипок — зум")
-                                .font(.caption2)
-                                .foregroundStyle(.white.opacity(0.8))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .adaptiveCameraGlass(style: uiStyle, in: Capsule(), interactive: false)
+                            if currentPhoto.beforeImage != nil {
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        showBeforeOriginal.toggle()
+                                    }
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: showBeforeOriginal ? "square" : "square.3.layers.3d")
+                                        Text(showBeforeOriginal ? "До (1 кадр)" : "После (Стек)")
+                                            .font(.caption.weight(.bold))
+                                    }
+                                    .foregroundStyle(showBeforeOriginal ? .white : .cyan)
+                                    .padding(.horizontal, 13)
+                                    .padding(.vertical, 10)
+                                }
+                                .adaptiveCameraGlass(
+                                    style: uiStyle,
+                                    in: Capsule(),
+                                    interactive: true,
+                                    tint: showBeforeOriginal ? nil : .cyan.opacity(0.28)
+                                )
+                            } else {
+                                Text("Двойной тап или щипок — зум")
+                                    .font(.caption2)
+                                    .foregroundStyle(.white.opacity(0.8))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .adaptiveCameraGlass(style: uiStyle, in: Capsule(), interactive: false)
+                            }
 
                             Spacer()
 
@@ -2724,6 +3669,9 @@ struct PhotoViewerSheet: View {
         }
         .onAppear {
             selectedID = camera.capturedPhotos.first?.id
+        }
+        .onChange(of: selectedID) { _, _ in
+            showBeforeOriginal = false
         }
         .sheet(isPresented: $showPhotoInfo) {
             if let photo = currentPhoto {
@@ -2838,6 +3786,9 @@ struct PhotoInfoSheet: View {
                     LabeledContent("Разрешение", value: photo.megapixelsText)
                     LabeledContent("Размер в пикселях", value: photo.pixelDimensionsText)
                     LabeledContent("Формат файла", value: photo.formatName)
+                    if let stackSummary = photo.stackSummary {
+                        LabeledContent("Focus Stacking", value: stackSummary)
+                    }
                     LabeledContent("Соотношение сторон", value: photo.aspectRatioLabel)
                     LabeledContent("Объектив", value: photo.lensLabel)
                     LabeledContent("Время съёмки", value: Self.dateFormatter.string(from: photo.capturedAt))
@@ -2891,6 +3842,8 @@ struct SettingsSheetView: View {
     @Binding var showHistogram: Bool
     @Binding var forcedStabilization: Bool
     @Binding var captureEffectRaw: String
+    @Binding var focusPeakingEnabled: Bool
+    @Binding var peakingColorRaw: String
     let camera: MacroCameraManager
     @Environment(\.dismiss) private var dismiss
 
@@ -2974,9 +3927,18 @@ struct SettingsSheetView: View {
                     }
                 }
 
-                Section("Отображение") {
+                Section("Отображение и фокус") {
                     Toggle("Живая гистограмма", isOn: $showHistogram)
                         .tint(.yellow)
+                    Toggle("Подсветка резкости (Focus Peaking)", isOn: $focusPeakingEnabled)
+                        .tint(.cyan)
+                    if focusPeakingEnabled {
+                        Picker("Цвет подсветки резкости", selection: $peakingColorRaw) {
+                            ForEach(FocusPeakingColor.allCases) { color in
+                                Text(color.rawValue).tag(color.rawValue)
+                            }
+                        }
+                    }
                 }
 
                 Section("Информация об объективе") {

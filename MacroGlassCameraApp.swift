@@ -5,6 +5,7 @@ import Observation
 import Accelerate
 import CoreImage
 import CoreMotion
+import CoreLocation
 import UIKit
 
 // MARK: - Точка входа приложения
@@ -33,6 +34,20 @@ enum CameraUIStyle: String, CaseIterable, Identifiable {
         case .liquidGlass: return "Усиленный эффект iOS 26 с каплями и преломлением"
         case .frosted: return "Классическое матовое размытие"
         case .transparent: return "Минималистичная прозрачная подложка"
+        }
+    }
+}
+
+enum CaptureEffectStyle: String, CaseIterable, Identifiable {
+    case edgeWave = "Радужная волна"
+    case liquidDrop = "Стекающая капля"
+
+    var id: String { rawValue }
+
+    var subtitle: String {
+        switch self {
+        case .edgeWave: return "Цветное свечение по краям экрана"
+        case .liquidDrop: return "Снимок каплей жидкого стекла стекает в левый нижний угол"
         }
     }
 }
@@ -117,6 +132,12 @@ struct CapturedMacroPhoto: Identifiable, Equatable {
     var assetLocalIdentifier: String?
     let capturedAt: Date
     let focusInfo: String
+    let megapixelsText: String
+    let pixelDimensionsText: String
+    let formatName: String
+    let lensLabel: String
+    let aspectRatioLabel: String
+    let location: CLLocation?
 
     static func == (lhs: CapturedMacroPhoto, rhs: CapturedMacroPhoto) -> Bool {
         lhs.id == rhs.id && lhs.assetLocalIdentifier == rhs.assetLocalIdentifier
@@ -301,6 +322,10 @@ final class MacroCameraManager: NSObject {
     var isMacroSupported: Bool = false
     var activeLensName: String = "Определение камеры..."
     var isTorchOn: Bool = false
+    var isAutoTorchEnabled: Bool = false
+    var currentTorchLevel: Float = 0.0
+    var currentLocation: CLLocation?
+    var locationAuthorized: Bool = false
     var isCapturing: Bool = false
     var capturedPhotos: [CapturedMacroPhoto] = []
     var statusMessage: String?
@@ -325,6 +350,8 @@ final class MacroCameraManager: NSObject {
     private let ciContext = CIContext()
     private let motionManager = CMMotionManager()
     private let motionQueue = OperationQueue()
+    private let locationManager = CLLocationManager()
+    private var lastTorchAdjustTime: CFAbsoluteTime = 0
 
     private var currentInput: AVCaptureDeviceInput?
     private var videoDevice: AVCaptureDevice?
@@ -337,6 +364,7 @@ final class MacroCameraManager: NSObject {
     private var isConfigured = false
 
     func checkPermissionsAndStart() {
+        configureLocationManager()
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
             cameraAuthorized = true
@@ -371,13 +399,49 @@ final class MacroCameraManager: NSObject {
         if isStabilizationEnabled {
             startGyroMonitoring()
         }
+        startLocationIfAuthorized()
     }
 
     func stopSession() {
         stopGyroMonitoring()
+        locationManager.stopUpdatingLocation()
         sessionQueue.async { [weak self] in
             guard let self, self.session.isRunning else { return }
             self.session.stopRunning()
+        }
+    }
+
+    private func configureLocationManager() {
+        locationManager.delegate = self
+        locationManager.desiredAccuracy = kCLLocationAccuracyBest
+        locationManager.distanceFilter = 5
+        let status = locationManager.authorizationStatus
+        if status == .notDetermined {
+            locationManager.requestWhenInUseAuthorization()
+        } else {
+            updateLocationAuthorization(status)
+        }
+    }
+
+    private func updateLocationAuthorization(_ status: CLAuthorizationStatus) {
+        let allowed = (status == .authorizedWhenInUse || status == .authorizedAlways)
+        DispatchQueue.main.async {
+            self.locationAuthorized = allowed
+        }
+        if allowed {
+            locationManager.startUpdatingLocation()
+        } else {
+            locationManager.stopUpdatingLocation()
+            DispatchQueue.main.async {
+                self.currentLocation = nil
+            }
+        }
+    }
+
+    private func startLocationIfAuthorized() {
+        let status = locationManager.authorizationStatus
+        if status == .authorizedWhenInUse || status == .authorizedAlways {
+            locationManager.startUpdatingLocation()
         }
     }
 
@@ -607,12 +671,16 @@ final class MacroCameraManager: NSObject {
                 self.applyFocusModeOnQueue(device: activeDevice, mode: targetFocusMode, lensPosition: targetLensPosition)
 
                 if keepTorchOn, activeDevice.hasTorch {
+                    let level = max(min(self.currentTorchLevel, 1.0), 0.15)
                     do {
                         try activeDevice.lockForConfiguration()
-                        try activeDevice.setTorchModeOn(level: 0.35)
+                        try activeDevice.setTorchModeOn(level: level)
                         activeDevice.unlockForConfiguration()
                     } catch {
-                        DispatchQueue.main.async { self.isTorchOn = false }
+                        DispatchQueue.main.async {
+                            self.isTorchOn = false
+                            self.currentTorchLevel = 0.0
+                        }
                     }
                 }
             }
@@ -731,25 +799,80 @@ final class MacroCameraManager: NSObject {
     }
 
     func toggleTorch() {
+        let nextEnabled = !isAutoTorchEnabled
+        isAutoTorchEnabled = nextEnabled
+        if nextEnabled {
+            lastTorchAdjustTime = 0
+            adjustAutoTorch(forBrightnessPercent: histogram.meanBrightnessPercent, forceImmediate: true)
+        } else {
+            applyTorchLevel(0.0)
+        }
+    }
+
+    private func applyTorchLevel(_ level: Float) {
+        let clamped = min(max(level, 0.0), 1.0)
         sessionQueue.async { [weak self] in
             guard let self, let device = self.videoDevice, device.hasTorch else { return }
-            let targetState = !self.isTorchOn
             do {
                 try device.lockForConfiguration()
-                if targetState {
-                    try device.setTorchModeOn(level: 0.35)
+                if clamped >= 0.05 {
+                    try device.setTorchModeOn(level: clamped)
                 } else {
                     device.torchMode = .off
                 }
                 device.unlockForConfiguration()
                 DispatchQueue.main.async {
-                    self.isTorchOn = targetState
+                    self.currentTorchLevel = clamped >= 0.05 ? clamped : 0.0
+                    self.isTorchOn = clamped >= 0.05
                 }
             } catch {
                 DispatchQueue.main.async {
-                    self.statusMessage = "Не удалось переключить подсветку."
+                    self.isTorchOn = false
+                    self.currentTorchLevel = 0.0
                 }
             }
+        }
+    }
+
+    /// Автоматическая регулировка интенсивности подсветки по яркости гистограммы с гистерезисом без мерцания
+    private func adjustAutoTorch(forBrightnessPercent brightness: Int, forceImmediate: Bool = false) {
+        guard isAutoTorchEnabled else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        if !forceImmediate && (now - lastTorchAdjustTime < 0.35) { return }
+        lastTorchAdjustTime = now
+
+        let current = currentTorchLevel
+        var target = current
+
+        if forceImmediate {
+            // Первичная оценка освещенности при включении кнопки
+            if brightness >= 52 {
+                target = 0.0
+            } else if brightness <= 14 {
+                target = 1.0
+            } else if brightness <= 26 {
+                target = 0.75
+            } else if brightness <= 38 {
+                target = 0.48
+            } else {
+                target = 0.25
+            }
+        } else {
+            // Плавная подстройка с зоной нечувствительности (44%..60%), чтобы свет не «мигал»
+            if brightness < 44 {
+                let deficit = Float(46 - brightness) / 46.0
+                let step = max(0.08, deficit * 0.38)
+                target = min(1.0, max(current, 0.12) + step)
+            } else if brightness > 60 && current > 0.0 {
+                let excess = Float(brightness - 58) / 42.0
+                let step = max(0.07, excess * 0.28)
+                target = max(0.0, current - step)
+                if target < 0.08 { target = 0.0 }
+            }
+        }
+
+        if abs(target - current) >= 0.05 || (target == 0.0 && current > 0.0) {
+            applyTorchLevel(target)
         }
     }
 
@@ -836,7 +959,7 @@ final class MacroCameraManager: NSObject {
         return (outData, preview)
     }
 
-    private func saveToPhotoLibrary(_ data: Data, photoID: UUID) {
+    private func saveToPhotoLibrary(_ data: Data, photoID: UUID, location: CLLocation?) {
         PHPhotoLibrary.requestAuthorization(for: .readWrite) { [weak self] status in
             guard status == .authorized || status == .limited else {
                 DispatchQueue.main.async {
@@ -849,6 +972,9 @@ final class MacroCameraManager: NSObject {
             PHPhotoLibrary.shared().performChanges {
                 let request = PHAssetCreationRequest.forAsset()
                 request.addResource(with: .photo, data: data, options: nil)
+                if let location {
+                    request.location = location
+                }
                 createdIdentifier = request.placeholderForCreatedAsset?.localIdentifier
             } completionHandler: { success, error in
                 DispatchQueue.main.async {
@@ -946,18 +1072,30 @@ extension MacroCameraManager: AVCapturePhotoCaptureDelegate {
 
         guard let image = previewImage else { return }
 
+        let pixelW = Int(round(image.size.width * image.scale))
+        let pixelH = Int(round(image.size.height * image.scale))
+        let exactMP = Double(pixelW * pixelH) / 1_000_000.0
         let formatTag = photo.isRawPhoto ? "RAW" : "HEIC"
-        let mpEstimate = Int(round(Double(image.size.width * image.scale * image.size.height * image.scale) / 1_000_000.0))
-        let resTag = mpEstimate >= 30 ? "48 МП" : "12 МП"
+        let formatFull = photo.isRawPhoto ? "RAW (Apple ProRAW)" : "HEIC"
+        let resTag = exactMP >= 30.0 ? "48 МП" : "12 МП"
+        let mpFormatted = String(format: "%.1f МП", exactMP)
+        let dimsFormatted = "\(pixelW) × \(pixelH) px"
         let ratioTag = photo.isRawPhoto ? "4:3" : pendingCaptureAspectRatio.rawValue
         let lensTag = activeLens.shortLabel(teleZoom: telephotoZoomMultiplier)
         let focusLabel = "\(lensTag) • \(formatTag) • \(resTag) • \(ratioTag)"
+        let capturedLoc = locationAuthorized ? currentLocation : nil
 
         let item = CapturedMacroPhoto(
             image: image,
             assetLocalIdentifier: nil,
             capturedAt: Date(),
-            focusInfo: focusLabel
+            focusInfo: focusLabel,
+            megapixelsText: mpFormatted,
+            pixelDimensionsText: dimsFormatted,
+            formatName: formatFull,
+            lensLabel: activeLens.fullTitle(teleZoom: telephotoZoomMultiplier),
+            aspectRatioLabel: ratioTag,
+            location: capturedLoc
         )
 
         DispatchQueue.main.async {
@@ -966,7 +1104,7 @@ extension MacroCameraManager: AVCapturePhotoCaptureDelegate {
                 self.capturedPhotos.removeLast()
             }
         }
-        saveToPhotoLibrary(finalData, photoID: item.id)
+        saveToPhotoLibrary(finalData, photoID: item.id, location: capturedLoc)
     }
 }
 
@@ -978,7 +1116,7 @@ extension MacroCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        guard histogramEnabled else { return }
+        guard histogramEnabled || isAutoTorchEnabled else { return }
         let now = CFAbsoluteTimeGetCurrent()
         guard now - lastHistogramTime >= 0.1 else { return }
         lastHistogramTime = now
@@ -1063,6 +1201,24 @@ extension MacroCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         )
         DispatchQueue.main.async {
             self.histogram = result
+            if self.isAutoTorchEnabled {
+                self.adjustAutoTorch(forBrightnessPercent: meanBright)
+            }
+        }
+    }
+}
+
+// MARK: - Делегат геолокации (CoreLocation)
+
+extension MacroCameraManager: CLLocationManagerDelegate {
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        updateLocationAuthorization(manager.authorizationStatus)
+    }
+
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard let latest = locations.last else { return }
+        DispatchQueue.main.async {
+            self.currentLocation = latest
         }
     }
 }
@@ -1315,6 +1471,118 @@ struct ScreenEdgeColorWaveView: View {
     }
 }
 
+// MARK: - Эффект съемки: снимок каплей жидкого стекла стекает в левый нижний угол
+
+struct LiquidDropCaptureEffectView: View {
+    let triggerID: UUID
+    let previewImage: UIImage?
+
+    @State private var phase: CGFloat = 0.0
+    @State private var isVisible: Bool = false
+
+    var body: some View {
+        GeometryReader { geo in
+            if isVisible {
+                let startW = geo.size.width * 0.88
+                let startH = geo.size.height * 0.72
+                let endSize: CGFloat = 22
+
+                let currentW = startW + (endSize - startW) * phase
+                let currentH = startH + (endSize - startH) * phase
+                let cornerRadius = 38 + (currentW / 2 - 38) * min(phase * 1.4, 1.0)
+
+                let startX = geo.size.width / 2
+                let startY = geo.size.height / 2
+                let targetX: CGFloat = 41
+                let targetY = geo.size.height - 56
+
+                // Плавная параболическая траектория стекания вниз и влево (к миниатюре галереи)
+                let curX = startX + (targetX - startX) * pow(phase, 1.15)
+                let curY = startY + (targetY - startY) * pow(phase, 1.55)
+                let dropOpacity = phase < 0.78 ? 0.92 : max(0.0, (1.0 - phase) / 0.22)
+
+                ZStack {
+                    // Вспомогательная шлейфовая микрокапля
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                colors: [Color.white.opacity(0.85), Color.cyan.opacity(0.35), Color.clear],
+                                center: .topLeading,
+                                startRadius: 1,
+                                endRadius: 14
+                            )
+                        )
+                        .frame(width: 14, height: 14)
+                        .position(
+                            x: startX + (targetX - startX) * pow(max(phase - 0.12, 0), 1.15),
+                            y: startY + (targetY - startY) * pow(max(phase - 0.12, 0), 1.55)
+                        )
+                        .opacity(phase > 0.18 ? dropOpacity * 0.75 : 0)
+
+                    // Основная капля снимка из жидкого стекла
+                    ZStack {
+                        if let previewImage {
+                            Image(uiImage: previewImage)
+                                .resizable()
+                                .scaledToFill()
+                                .opacity(0.75)
+                        } else {
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.55), Color.cyan.opacity(0.28)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        }
+
+                        // Стеклянный блик и радужное преломление на поверхности капли
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .fill(
+                                RadialGradient(
+                                    colors: [Color.white.opacity(0.55), Color.clear],
+                                    center: .topLeading,
+                                    startRadius: 2,
+                                    endRadius: max(currentW * 0.65, 20)
+                                )
+                            )
+
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .stroke(
+                                LinearGradient(
+                                    colors: [.white.opacity(0.95), .cyan.opacity(0.75), .purple.opacity(0.6), .white.opacity(0.85)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 2.2
+                            )
+                    }
+                    .frame(width: max(currentW, 12), height: max(currentH, 12))
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                    .shadow(color: Color.cyan.opacity(0.35), radius: 14, y: 6)
+                    .position(x: curX, y: curY)
+                    .opacity(dropOpacity)
+                }
+            }
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .onChange(of: triggerID) { _, _ in
+            runDropAnimation()
+        }
+    }
+
+    private func runDropAnimation() {
+        phase = 0.0
+        isVisible = true
+        withAnimation(.timingCurve(0.25, 0.85, 0.35, 1.0, duration: 0.72)) {
+            phase = 1.0
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.76) {
+            isVisible = false
+            phase = 0.0
+        }
+    }
+}
+
 // MARK: - Анимация капли жидкого стекла в точке фокусировки на экране
 
 struct LiquidFocusPointView: View {
@@ -1447,12 +1715,15 @@ struct MacroCameraView: View {
     @AppStorage("macro.ui.style") private var uiStyleRaw: String = CameraUIStyle.liquidGlass.rawValue
     @AppStorage("macro.show.histogram") private var showHistogram: Bool = true
     @AppStorage("macro.forced.stabilization") private var forcedStabilization: Bool = true
+    @AppStorage("macro.capture.effect") private var captureEffectRaw: String = CaptureEffectStyle.edgeWave.rawValue
 
     @State private var showSettings = false
     @State private var showPhotoViewer = false
     @State private var showShutterFlash = false
     @State private var isShutterGlowing = false
     @State private var edgeWaveTrigger = UUID()
+    @State private var dropEffectTrigger = UUID()
+    @State private var isCleanMode = false
 
     @State private var isLensMenuExpanded = false
     @State private var isFormatMenuExpanded = false
@@ -1466,6 +1737,10 @@ struct MacroCameraView: View {
 
     private var uiStyle: CameraUIStyle {
         CameraUIStyle(rawValue: uiStyleRaw) ?? .liquidGlass
+    }
+
+    private var captureEffect: CaptureEffectStyle {
+        CaptureEffectStyle(rawValue: captureEffectRaw) ?? .edgeWave
     }
 
     /// Цвет верхнего и нижнего градиентов: белый в покое, плавно переходит в красный пропорционально тряске
@@ -1563,11 +1838,15 @@ struct MacroCameraView: View {
             }
 
             ScreenEdgeColorWaveView(triggerID: edgeWaveTrigger)
+            LiquidDropCaptureEffectView(triggerID: dropEffectTrigger, previewImage: camera.lastCapturedImage)
 
             VStack(spacing: 12) {
-                topBar
+                if !isCleanMode {
+                    topBar
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
 
-                if let message = camera.statusMessage {
+                if !isCleanMode, let message = camera.statusMessage {
                     Text(message)
                         .font(.footnote)
                         .foregroundStyle(.white)
@@ -1609,6 +1888,7 @@ struct MacroCameraView: View {
                 selectedStyleRaw: $uiStyleRaw,
                 showHistogram: $showHistogram,
                 forcedStabilization: $forcedStabilization,
+                captureEffectRaw: $captureEffectRaw,
                 camera: camera
             )
             .presentationDetents([.medium, .large])
@@ -1618,12 +1898,12 @@ struct MacroCameraView: View {
         }
     }
 
-    // MARK: - Верхняя панель
+    // MARK: - Верхняя панель (кнопки всегда в правом верхнем углу, гистограмма сверху по центру)
 
     private var topBar: some View {
         VStack(spacing: 10) {
-            AdaptiveGlassContainer(style: uiStyle, spacing: 12) {
-                HStack(alignment: .top, spacing: 10) {
+            AdaptiveGlassContainer(style: uiStyle, spacing: 10) {
+                HStack(alignment: .center, spacing: 10) {
                     HStack(spacing: 7) {
                         Text(camera.effectiveFormat.rawValue)
                             .font(.caption.weight(.bold))
@@ -1676,30 +1956,33 @@ struct MacroCameraView: View {
 
                     Spacer()
 
-                    if showHistogram {
-                        LiveHistogramView(data: camera.histogram, uiStyle: uiStyle)
-                            .transition(.scale(scale: 0.9).combined(with: .opacity))
-                    }
-                }
-            }
-
-            AdaptiveGlassContainer(style: uiStyle, spacing: 10) {
-                HStack(spacing: 10) {
-                    Spacer()
-
+                    // Умная авто-вспышка (интенсивность зависит от яркости по гистограмме)
                     Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         camera.toggleTorch()
                     } label: {
-                        Image(systemName: camera.isTorchOn ? "flashlight.on.fill" : "flashlight.off.fill")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(camera.isTorchOn ? .yellow : .white)
-                            .frame(width: 40, height: 40)
+                        ZStack(alignment: .bottomTrailing) {
+                            Image(systemName: camera.isAutoTorchEnabled ? (camera.isTorchOn ? "flashlight.on.fill" : "bolt.badge.automatic.fill") : "flashlight.off.fill")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(camera.isAutoTorchEnabled ? .yellow : .white)
+                                .frame(width: 42, height: 42)
+
+                            if camera.isAutoTorchEnabled && camera.currentTorchLevel > 0.05 {
+                                Text("\(Int(round(camera.currentTorchLevel * 100)))%")
+                                    .font(.system(size: 7.5, weight: .heavy).monospacedDigit())
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 3)
+                                    .padding(.vertical, 0.5)
+                                    .background(Color.yellow, in: Capsule())
+                                    .offset(x: 2, y: 1)
+                            }
+                        }
                     }
                     .adaptiveCameraGlass(
                         style: uiStyle,
                         in: Circle(),
                         interactive: true,
-                        tint: camera.isTorchOn ? .yellow : nil
+                        tint: camera.isAutoTorchEnabled ? .yellow.opacity(camera.isTorchOn ? 0.38 : 0.2) : nil
                     )
 
                     Button {
@@ -1708,10 +1991,19 @@ struct MacroCameraView: View {
                         Image(systemName: "slider.horizontal.3")
                             .font(.system(size: 15, weight: .medium))
                             .foregroundStyle(.white)
-                            .frame(width: 40, height: 40)
+                            .frame(width: 42, height: 42)
                     }
                     .adaptiveCameraGlass(style: uiStyle, in: Circle(), interactive: true)
                 }
+            }
+
+            if showHistogram {
+                HStack {
+                    Spacer()
+                    LiveHistogramView(data: camera.histogram, uiStyle: uiStyle)
+                    Spacer()
+                }
+                .transition(.scale(scale: 0.9).combined(with: .opacity))
             }
         }
     }
@@ -1720,63 +2012,92 @@ struct MacroCameraView: View {
 
     private var bottomControls: some View {
         VStack(spacing: 16) {
-            HStack(spacing: 12) {
-                MinimalFocusSlider(
-                    value: Binding(
-                        get: { camera.lensPosition },
-                        set: { camera.lensPosition = $0 }
-                    ),
-                    isManualActive: camera.focusMode == .manual,
-                    uiStyle: uiStyle,
-                    onDragChanged: { pos in
-                        collapseBottomMenus()
-                        focusIndicator = nil
-                        camera.setManualLensPosition(pos)
-                    },
-                    onDoubleTapResetAuto: {
-                        withAnimation(.spring(duration: 0.3)) {
-                            camera.resetToContinuousAutoFocus()
+            if !isCleanMode {
+                HStack(spacing: 12) {
+                    MinimalFocusSlider(
+                        value: Binding(
+                            get: { camera.lensPosition },
+                            set: { camera.lensPosition = $0 }
+                        ),
+                        isManualActive: camera.focusMode == .manual,
+                        uiStyle: uiStyle,
+                        onDragChanged: { pos in
+                            collapseBottomMenus()
+                            focusIndicator = nil
+                            camera.setManualLensPosition(pos)
+                        },
+                        onDoubleTapResetAuto: {
+                            withAnimation(.spring(duration: 0.3)) {
+                                camera.resetToContinuousAutoFocus()
+                            }
                         }
-                    }
-                )
+                    )
 
-                aspectRatioDropletPicker
+                    aspectRatioDropletPicker
+                }
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
             ZStack {
-                HStack {
-                    Button {
-                        if !camera.capturedPhotos.isEmpty {
-                            showPhotoViewer = true
-                        }
-                    } label: {
-                        ZStack(alignment: .topTrailing) {
-                            Group {
-                                if let img = camera.lastCapturedImage {
-                                    Image(uiImage: img)
-                                        .resizable()
-                                        .scaledToFill()
-                                } else {
-                                    Image(systemName: "photo")
-                                        .foregroundStyle(.white.opacity(0.75))
+                HStack(spacing: 10) {
+                    if !isCleanMode {
+                        Button {
+                            if !camera.capturedPhotos.isEmpty {
+                                showPhotoViewer = true
+                            }
+                        } label: {
+                            ZStack(alignment: .topTrailing) {
+                                Group {
+                                    if let img = camera.lastCapturedImage {
+                                        Image(uiImage: img)
+                                            .resizable()
+                                            .scaledToFill()
+                                    } else {
+                                        Image(systemName: "photo")
+                                            .foregroundStyle(.white.opacity(0.75))
+                                    }
+                                }
+                                .frame(width: 50, height: 50)
+                                .clipShape(Circle())
+
+                                if camera.capturedPhotos.count > 1 {
+                                    Text("\(camera.capturedPhotos.count)")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(.black)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.yellow, in: Capsule())
+                                        .offset(x: 4, y: -4)
                                 }
                             }
-                            .frame(width: 52, height: 52)
-                            .clipShape(Circle())
-
-                            if camera.capturedPhotos.count > 1 {
-                                Text("\(camera.capturedPhotos.count)")
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(.black)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(Color.yellow, in: Capsule())
-                                    .offset(x: 4, y: -4)
-                            }
                         }
+                        .adaptiveCameraGlass(style: uiStyle, in: Circle(), interactive: true)
+                        .disabled(camera.capturedPhotos.isEmpty)
+                        .transition(.scale(scale: 0.7).combined(with: .opacity))
+                    } else {
+                        Color.clear.frame(width: 50, height: 50)
                     }
-                    .adaptiveCameraGlass(style: uiStyle, in: Circle(), interactive: true)
-                    .disabled(camera.capturedPhotos.isEmpty)
+
+                    // Кнопка скрытия всех элементов кроме спуска (левее кнопки затвора)
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        collapseBottomMenus()
+                        withAnimation(.spring(duration: 0.35, bounce: 0.18)) {
+                            isCleanMode.toggle()
+                        }
+                    } label: {
+                        Image(systemName: isCleanMode ? "eye" : "eye.slash")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.white.opacity(isCleanMode ? 0.85 : 0.95))
+                            .frame(width: 38, height: 38)
+                    }
+                    .adaptiveCameraGlass(
+                        style: uiStyle,
+                        in: Circle(),
+                        interactive: true,
+                        tint: isCleanMode ? .white.opacity(0.12) : nil
+                    )
+                    .opacity(isCleanMode ? 0.45 : 1.0)
 
                     Spacer()
                 }
@@ -1828,10 +2149,13 @@ struct MacroCameraView: View {
                 .adaptiveCameraGlass(style: uiStyle, in: Capsule(), interactive: true)
                 .disabled(camera.isCapturing || camera.isSwitchingLens)
 
-                HStack(spacing: 10) {
-                    Spacer()
-                    formatDropletPicker
-                    lensDropletPicker
+                if !isCleanMode {
+                    HStack(spacing: 10) {
+                        Spacer()
+                        formatDropletPicker
+                        lensDropletPicker
+                    }
+                    .transition(.scale(scale: 0.7).combined(with: .opacity))
                 }
             }
             .frame(height: 64)
@@ -2160,7 +2484,12 @@ struct MacroCameraView: View {
 
     private func executeCaptureWithEffects() {
         UIImpactFeedbackGenerator(style: .soft).impactOccurred()
-        edgeWaveTrigger = UUID()
+        switch captureEffect {
+        case .edgeWave:
+            edgeWaveTrigger = UUID()
+        case .liquidDrop:
+            dropEffectTrigger = UUID()
+        }
 
         withAnimation(.easeOut(duration: 0.12)) {
             showShutterFlash = true
@@ -2189,6 +2518,7 @@ struct PhotoViewerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selectedID: UUID?
     @State private var isDeleting = false
+    @State private var showPhotoInfo = false
 
     private var currentPhoto: CapturedMacroPhoto? {
         if let selectedID, let found = camera.capturedPhotos.first(where: { $0.id == selectedID }) {
@@ -2259,7 +2589,19 @@ struct PhotoViewerSheet: View {
 
                         Spacer()
 
-                        Color.clear.frame(width: 44, height: 44)
+                        if currentPhoto != nil {
+                            Button {
+                                showPhotoInfo = true
+                            } label: {
+                                Image(systemName: "info.circle")
+                                    .font(.system(size: 18, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 44, height: 44)
+                            }
+                            .adaptiveCameraGlass(style: uiStyle, in: Circle(), interactive: true)
+                        } else {
+                            Color.clear.frame(width: 44, height: 44)
+                        }
                     }
                 }
                 .padding(.horizontal, 18)
@@ -2307,6 +2649,12 @@ struct PhotoViewerSheet: View {
         }
         .onAppear {
             selectedID = camera.capturedPhotos.first?.id
+        }
+        .sheet(isPresented: $showPhotoInfo) {
+            if let photo = currentPhoto {
+                PhotoInfoSheet(photo: photo, locationAuthorized: camera.locationAuthorized)
+                    .presentationDetents([.medium])
+            }
         }
     }
 
@@ -2391,12 +2739,83 @@ struct ZoomableMacroImageView: View {
     }
 }
 
+// MARK: - Карточка информации о снимке (кнопка i)
+
+struct PhotoInfoSheet: View {
+    let photo: CapturedMacroPhoto
+    let locationAuthorized: Bool
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var placeDescription: String?
+
+    private static let dateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "ru_RU")
+        df.dateStyle = .long
+        df.timeStyle = .medium
+        return df
+    }()
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Параметры снимка") {
+                    LabeledContent("Разрешение", value: photo.megapixelsText)
+                    LabeledContent("Размер в пикселях", value: photo.pixelDimensionsText)
+                    LabeledContent("Формат файла", value: photo.formatName)
+                    LabeledContent("Соотношение сторон", value: photo.aspectRatioLabel)
+                    LabeledContent("Объектив", value: photo.lensLabel)
+                    LabeledContent("Время съёмки", value: Self.dateFormatter.string(from: photo.capturedAt))
+                }
+
+                Section("Геоданные") {
+                    if let loc = photo.location {
+                        if let placeDescription {
+                            LabeledContent("Место", value: placeDescription)
+                        }
+                        LabeledContent(
+                            "Координаты",
+                            value: String(format: "%.5f, %.5f", loc.coordinate.latitude, loc.coordinate.longitude)
+                        )
+                    } else if locationAuthorized {
+                        Text("Координаты не успели определиться в момент съёмки.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Доступ к геолокации не выдан. Разрешите геолокацию в Настройках iPhone, чтобы записывать место съёмки.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .navigationTitle("О снимке")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Готово") { dismiss() }
+                }
+            }
+            .task {
+                guard let loc = photo.location else { return }
+                let geocoder = CLGeocoder()
+                if let placemark = (try? await geocoder.reverseGeocodeLocation(loc))?.first {
+                    let parts = [placemark.locality, placemark.thoroughfare, placemark.country].compactMap { $0 }
+                    if !parts.isEmpty {
+                        placeDescription = parts.joined(separator: ", ")
+                    }
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Экран настроек внешнего вида интерфейса
 
 struct SettingsSheetView: View {
     @Binding var selectedStyleRaw: String
     @Binding var showHistogram: Bool
     @Binding var forcedStabilization: Bool
+    @Binding var captureEffectRaw: String
     let camera: MacroCameraManager
     @Environment(\.dismiss) private var dismiss
 
@@ -2449,6 +2868,29 @@ struct SettingsSheetView: View {
                                 }
                                 Spacer()
                                 if selectedStyleRaw == style.rawValue {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(.yellow)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section("Эффект съёмки") {
+                    ForEach(CaptureEffectStyle.allCases) { effect in
+                        Button {
+                            captureEffectRaw = effect.rawValue
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(effect.rawValue)
+                                        .foregroundStyle(.primary)
+                                    Text(effect.subtitle)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if captureEffectRaw == effect.rawValue {
                                     Image(systemName: "checkmark.circle.fill")
                                         .foregroundStyle(.yellow)
                                 }

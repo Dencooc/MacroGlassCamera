@@ -1973,64 +1973,19 @@ struct MacroCameraView: View {
         }
     }
 
-    // MARK: - Верхняя панель (кнопки всегда в правом верхнем углу, гистограмма сверху по центру)
+    // MARK: - Верхняя панель (гистограмма в левом верхнем углу, фонарик и настройки в правом верхнем)
 
     private var topBar: some View {
-        VStack(spacing: 10) {
-            AdaptiveGlassContainer(style: uiStyle, spacing: 10) {
-                HStack(alignment: .center, spacing: 10) {
-                    HStack(spacing: 7) {
-                        Text(camera.effectiveFormat.rawValue)
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(camera.effectiveFormat == .raw ? .yellow : .white)
+        AdaptiveGlassContainer(style: uiStyle, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                if showHistogram {
+                    LiveHistogramView(data: camera.histogram, uiStyle: uiStyle)
+                        .transition(.scale(scale: 0.9, anchor: .topLeading).combined(with: .opacity))
+                }
 
-                        Circle()
-                            .fill(Color.white.opacity(0.45))
-                            .frame(width: 3.5, height: 3.5)
+                Spacer()
 
-                        Text(camera.effectiveResolution.shortLabel)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(camera.effectiveResolution == .mp48 ? .yellow : .white)
-
-                        Circle()
-                            .fill(Color.white.opacity(0.45))
-                            .frame(width: 3.5, height: 3.5)
-
-                        Text(camera.aspectRatio.rawValue)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white.opacity(0.95))
-
-                        if camera.isStabilizationEnabled {
-                            Circle()
-                                .fill(camera.isHandSteady ? Color.green : (camera.shakeIntensity < 0.55 ? Color.orange : Color.red))
-                                .frame(width: 6, height: 6)
-                        }
-
-                        if camera.isFocusLocked {
-                            Image(systemName: "lock.fill")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(.yellow)
-                        }
-                    }
-                    .padding(.horizontal, 13)
-                    .frame(height: 44)
-                    .adaptiveCameraGlass(
-                        style: uiStyle,
-                        in: Capsule(),
-                        interactive: false,
-                        tint: camera.isFocusLocked ? .yellow.opacity(0.22) : nil
-                    )
-                    .onTapGesture {
-                        if camera.isFocusLocked {
-                            withAnimation(.spring(duration: 0.3)) {
-                                camera.resetToContinuousAutoFocus()
-                                focusIndicator = nil
-                            }
-                        }
-                    }
-
-                    Spacer()
-
+                HStack(spacing: 10) {
                     // Умная авто-вспышка (интенсивность зависит от яркости по гистограмме)
                     Button {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -2070,15 +2025,6 @@ struct MacroCameraView: View {
                     }
                     .adaptiveCameraGlass(style: uiStyle, in: Circle(), interactive: true)
                 }
-            }
-
-            if showHistogram {
-                HStack {
-                    Spacer()
-                    LiveHistogramView(data: camera.histogram, uiStyle: uiStyle)
-                    Spacer()
-                }
-                .transition(.scale(scale: 0.9).combined(with: .opacity))
             }
         }
     }

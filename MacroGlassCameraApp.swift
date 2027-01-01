@@ -40,6 +40,38 @@ enum MacroFocusMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum CameraLensOption: String, CaseIterable, Identifiable {
+    case ultraWide
+    case wide
+    case telephoto
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .ultraWide: return "0.5×"
+        case .wide: return "1×"
+        case .telephoto: return "Теле"
+        }
+    }
+
+    var fullTitle: String {
+        switch self {
+        case .ultraWide: return "Ultra Wide (Макро)"
+        case .wide: return "Основная (1×)"
+        case .telephoto: return "Телефото"
+        }
+    }
+
+    var deviceType: AVCaptureDevice.DeviceType {
+        switch self {
+        case .ultraWide: return .builtInUltraWideCamera
+        case .wide: return .builtInWideAngleCamera
+        case .telephoto: return .builtInTelephotoCamera
+        }
+    }
+}
+
 struct CapturedMacroPhoto: Identifiable, Equatable {
     let id = UUID()
     let image: UIImage
@@ -145,6 +177,10 @@ final class MacroCameraManager: NSObject {
     var focusMode: MacroFocusMode = .manual
     /// 0.0 = абсолютный физический минимум дистанции фокусировки (МДФ), 1.0 = бесконечность
     var lensPosition: Float = 0.0
+    var availableLenses: [CameraLensOption] = []
+    var activeLens: CameraLensOption = .ultraWide
+    var isSwitchingLens: Bool = false
+
     var minimumFocusDistanceMM: Int?
     var isMacroSupported: Bool = false
     var activeLensName: String = "Определение камеры..."
@@ -160,7 +196,9 @@ final class MacroCameraManager: NSObject {
 
     private let sessionQueue = DispatchQueue(label: "com.macroglass.camera.session")
     private let photoOutput = AVCapturePhotoOutput()
+    private var currentInput: AVCaptureDeviceInput?
     private var videoDevice: AVCaptureDevice?
+    private var devicesByLens: [CameraLensOption: AVCaptureDevice] = [:]
     private var isConfigured = false
 
     func checkPermissionsAndStart() {
@@ -205,32 +243,48 @@ final class MacroCameraManager: NSObject {
     }
 
     private func configureSession() {
-        session.beginConfiguration()
-        session.sessionPreset = .photo
-
-        // Для настоящего макро (до 2 см) жестко выбираем Ultra Wide с автофокусом
+        // Ищем все физические задние объективы iPhone
         let discovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInUltraWideCamera, .builtInWideAngleCamera],
+            deviceTypes: [.builtInUltraWideCamera, .builtInWideAngleCamera, .builtInTelephotoCamera],
             mediaType: .video,
             position: .back
         )
 
-        let selectedDevice = discovery.devices.first(where: {
-            $0.deviceType == .builtInUltraWideCamera && $0.isFocusModeSupported(.locked)
-        }) ?? discovery.devices.first
+        var foundMap: [CameraLensOption: AVCaptureDevice] = [:]
+        var foundList: [CameraLensOption] = []
 
-        guard let device = selectedDevice else {
-            session.commitConfiguration()
+        for option in CameraLensOption.allCases {
+            if let device = discovery.devices.first(where: { $0.deviceType == option.deviceType }) {
+                foundMap[option] = device
+                foundList.append(option)
+            }
+        }
+
+        devicesByLens = foundMap
+
+        // По умолчанию стартуем с Ultra Wide (для 2 см макро), если доступен
+        let initialLens: CameraLensOption
+        if foundMap[.ultraWide] != nil {
+            initialLens = .ultraWide
+        } else if let first = foundList.first {
+            initialLens = first
+        } else {
             DispatchQueue.main.async {
                 self.statusMessage = "Камера не найдена (для теста нужен реальный iPhone)."
             }
             return
         }
 
+        guard let device = foundMap[initialLens] else { return }
+
+        session.beginConfiguration()
+        session.sessionPreset = .photo
+
         do {
             let input = try AVCaptureDeviceInput(device: device)
             if session.canAddInput(input) {
                 session.addInput(input)
+                currentInput = input
             }
             if session.canAddOutput(photoOutput) {
                 session.addOutput(photoOutput)
@@ -246,23 +300,93 @@ final class MacroCameraManager: NSObject {
 
         session.commitConfiguration()
 
-        // Читаем аппаратную минимальную дистанцию фокусировки (в миллиметрах)
-        let minDist = device.minimumFocusDistance
-        let supportsMacro = (device.deviceType == .builtInUltraWideCamera)
-            && device.isFocusModeSupported(.locked)
-            && (minDist > 0 && minDist <= 50)
+        DispatchQueue.main.async {
+            self.availableLenses = foundList
+            self.activeLens = initialLens
+        }
+        publishLensMetrics(for: device, lens: initialLens)
+        applyFocusMode(focusMode, lensPosition: lensPosition)
+    }
 
-        let lensTitle = device.deviceType == .builtInUltraWideCamera
-            ? "Ultra Wide (13 мм)"
-            : "Основная камера (24 мм)"
+    /// Переключение физического объектива прямо во время съемки
+    func switchLens(to lens: CameraLensOption) {
+        guard lens != activeLens, !isSwitchingLens else { return }
+        isSwitchingLens = true
+        statusMessage = nil
+
+        let targetFocusMode = focusMode
+        let targetLensPosition = lensPosition
+        let keepTorchOn = isTorchOn
+
+        sessionQueue.async { [weak self] in
+            guard let self, let newDevice = self.devicesByLens[lens] else {
+                DispatchQueue.main.async { self?.isSwitchingLens = false }
+                return
+            }
+
+            // Выключаем фонарик на старом устройстве перед переключением
+            if let oldDevice = self.videoDevice, oldDevice.hasTorch, oldDevice.torchMode != .off {
+                try? oldDevice.lockForConfiguration()
+                oldDevice.torchMode = .off
+                oldDevice.unlockForConfiguration()
+            }
+
+            self.session.beginConfiguration()
+            if let oldInput = self.currentInput {
+                self.session.removeInput(oldInput)
+            }
+
+            do {
+                let newInput = try AVCaptureDeviceInput(device: newDevice)
+                if self.session.canAddInput(newInput) {
+                    self.session.addInput(newInput)
+                    self.currentInput = newInput
+                    self.videoDevice = newDevice
+                } else if let oldInput = self.currentInput, self.session.canAddInput(oldInput) {
+                    self.session.addInput(oldInput)
+                }
+            } catch {
+                if let oldInput = self.currentInput, self.session.canAddInput(oldInput) {
+                    self.session.addInput(oldInput)
+                }
+                DispatchQueue.main.async {
+                    self.statusMessage = "Не удалось переключить объектив."
+                }
+            }
+
+            self.session.commitConfiguration()
+
+            if let activeDevice = self.videoDevice {
+                self.publishLensMetrics(for: activeDevice, lens: lens)
+                self.applyFocusModeOnQueue(device: activeDevice, mode: targetFocusMode, lensPosition: targetLensPosition)
+
+                if keepTorchOn, activeDevice.hasTorch {
+                    do {
+                        try activeDevice.lockForConfiguration()
+                        try activeDevice.setTorchModeOn(level: 0.35)
+                        activeDevice.unlockForConfiguration()
+                    } catch {
+                        DispatchQueue.main.async { self.isTorchOn = false }
+                    }
+                }
+            }
+
+            DispatchQueue.main.async {
+                self.activeLens = lens
+                self.isSwitchingLens = false
+            }
+        }
+    }
+
+    private func publishLensMetrics(for device: AVCaptureDevice, lens: CameraLensOption) {
+        let minDist = device.minimumFocusDistance
+        let isMacro = (lens == .ultraWide) && device.isFocusModeSupported(.locked) && (minDist > 0 && minDist <= 50)
 
         DispatchQueue.main.async {
             self.minimumFocusDistanceMM = minDist > 0 ? minDist : nil
-            self.isMacroSupported = supportsMacro
-            self.activeLensName = lensTitle
+            self.isMacroSupported = isMacro
+            self.activeLensName = lens.fullTitle
         }
-
-        applyFocusMode(focusMode, lensPosition: lensPosition)
     }
 
     func setFocusMode(_ mode: MacroFocusMode) {
@@ -282,23 +406,27 @@ final class MacroCameraManager: NSObject {
     private func applyFocusMode(_ mode: MacroFocusMode, lensPosition: Float) {
         sessionQueue.async { [weak self] in
             guard let self, let device = self.videoDevice else { return }
-            do {
-                try device.lockForConfiguration()
-                switch mode {
-                case .auto:
-                    if device.isFocusModeSupported(.continuousAutoFocus) {
-                        device.focusMode = .continuousAutoFocus
-                    }
-                case .manual:
-                    if device.isFocusModeSupported(.locked) {
-                        device.setFocusModeLocked(lensPosition: lensPosition, completionHandler: nil)
-                    }
+            self.applyFocusModeOnQueue(device: device, mode: mode, lensPosition: lensPosition)
+        }
+    }
+
+    private func applyFocusModeOnQueue(device: AVCaptureDevice, mode: MacroFocusMode, lensPosition: Float) {
+        do {
+            try device.lockForConfiguration()
+            switch mode {
+            case .auto:
+                if device.isFocusModeSupported(.continuousAutoFocus) {
+                    device.focusMode = .continuousAutoFocus
                 }
-                device.unlockForConfiguration()
-            } catch {
-                DispatchQueue.main.async {
-                    self.statusMessage = "Не удалось изменить фокус: \(error.localizedDescription)"
+            case .manual:
+                if device.isFocusModeSupported(.locked) {
+                    device.setFocusModeLocked(lensPosition: lensPosition, completionHandler: nil)
                 }
+            }
+            device.unlockForConfiguration()
+        } catch {
+            DispatchQueue.main.async {
+                self.statusMessage = "Не удалось изменить фокус: \(error.localizedDescription)"
             }
         }
     }
@@ -332,7 +460,6 @@ final class MacroCameraManager: NSObject {
             do {
                 try device.lockForConfiguration()
                 if targetState {
-                    // Мягкая подсветка 35%, чтобы не пересвечивать макро-объект вблизи
                     try device.setTorchModeOn(level: 0.35)
                 } else {
                     device.torchMode = .off
@@ -350,7 +477,7 @@ final class MacroCameraManager: NSObject {
     }
 
     func capturePhoto() {
-        guard !isCapturing else { return }
+        guard !isCapturing, !isSwitchingLens else { return }
         isCapturing = true
 
         sessionQueue.async { [weak self] in
@@ -361,7 +488,6 @@ final class MacroCameraManager: NSObject {
         }
     }
 
-    /// Сохраняет фото в медиатеку и запоминает localIdentifier, чтобы его можно было удалить из просмотрщика
     private func saveToPhotoLibrary(_ data: Data, photoID: UUID) {
         PHPhotoLibrary.requestAuthorization(for: .readWrite) { [weak self] status in
             guard status == .authorized || status == .limited else {
@@ -389,7 +515,6 @@ final class MacroCameraManager: NSObject {
         }
     }
 
-    /// Удаляет снимок из приложения и из медиатеки Фото iOS
     func deletePhoto(_ photo: CapturedMacroPhoto, completion: @escaping (Bool) -> Void) {
         guard let localID = photo.assetLocalIdentifier else {
             capturedPhotos.removeAll { $0.id == photo.id }
@@ -451,9 +576,10 @@ extension MacroCameraManager: AVCapturePhotoCaptureDelegate {
         guard let data = photo.fileDataRepresentation(),
               let image = UIImage(data: data) else { return }
 
-        let focusLabel = focusMode == .auto
-            ? "Автофокус"
-            : String(format: "Фокус: %.2f", lensPosition)
+        let focusPart = focusMode == .auto
+            ? "Авто"
+            : String(format: "Фокус %.2f", lensPosition)
+        let focusLabel = "\(activeLens.shortLabel) • \(focusPart)"
 
         let item = CapturedMacroPhoto(
             image: image,
@@ -464,7 +590,6 @@ extension MacroCameraManager: AVCapturePhotoCaptureDelegate {
 
         DispatchQueue.main.async {
             self.capturedPhotos.insert(item, at: 0)
-            // Храним в оперативной памяти до 30 последних снимков сессии
             if self.capturedPhotos.count > 30 {
                 self.capturedPhotos.removeLast()
             }
@@ -542,7 +667,7 @@ struct MacroCameraView: View {
                     .transition(.opacity)
             }
 
-            VStack(spacing: 16) {
+            VStack(spacing: 14) {
                 topBar
 
                 if let message = camera.statusMessage {
@@ -692,15 +817,45 @@ struct MacroCameraView: View {
             if let mm = camera.minimumFocusDistanceMM {
                 return "0.00 (предел ~\(mm) мм)"
             }
-            return "0.00 (макс. макро)"
+            return "0.00 (макс. близко)"
         }
         return String(format: "%.2f", camera.lensPosition)
     }
 
-    // MARK: - Нижняя панель
+    // MARK: - Нижняя панель (объективы + Авто/Ручной + спуск)
 
     private var bottomControls: some View {
-        VStack(spacing: 18) {
+        VStack(spacing: 14) {
+            // Стеклянный переключатель объективов: 0.5× (Макро) / 1× / Теле
+            if camera.availableLenses.count > 1 {
+                AdaptiveGlassContainer(style: uiStyle, spacing: 10) {
+                    HStack(spacing: 8) {
+                        ForEach(camera.availableLenses) { lens in
+                            let isSelected = camera.activeLens == lens
+                            Button {
+                                withAnimation(.spring(duration: 0.3, bounce: 0.25)) {
+                                    camera.switchLens(to: lens)
+                                }
+                            } label: {
+                                Text(lens.shortLabel)
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(isSelected ? .yellow : .white.opacity(0.9))
+                                    .frame(minWidth: 42, minHeight: 38)
+                                    .padding(.horizontal, lens == .telephoto ? 8 : 2)
+                            }
+                            .adaptiveCameraGlass(
+                                style: uiStyle,
+                                in: Capsule(),
+                                interactive: true,
+                                tint: isSelected ? .yellow.opacity(0.28) : nil
+                            )
+                            .disabled(camera.isSwitchingLens)
+                        }
+                    }
+                }
+            }
+
+            // Переключатель режима фокусировки
             AdaptiveGlassContainer(style: uiStyle, spacing: 8) {
                 HStack(spacing: 6) {
                     ForEach(MacroFocusMode.allCases) { mode in
@@ -726,8 +881,8 @@ struct MacroCameraView: View {
                 }
             }
 
+            // Нижний ряд: миниатюра + кнопка спуска
             HStack {
-                // Кнопка-миниатюра открывает просмотрщик снятых фото
                 Button {
                     if !camera.capturedPhotos.isEmpty {
                         showPhotoViewer = true
@@ -777,7 +932,7 @@ struct MacroCameraView: View {
                     }
                 }
                 .adaptiveCameraGlass(style: uiStyle, in: Circle(), interactive: true)
-                .disabled(camera.isCapturing)
+                .disabled(camera.isCapturing || camera.isSwitchingLens)
 
                 Spacer()
 
@@ -848,7 +1003,6 @@ struct PhotoViewerSheet: View {
                 .ignoresSafeArea()
             }
 
-            // Плавающие элементы управления просмотрщика
             VStack {
                 AdaptiveGlassContainer(style: uiStyle, spacing: 12) {
                     HStack {

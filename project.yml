@@ -11,6 +11,16 @@ targets:
       - path: MacroGlassCameraApp.swift
     info:
       path: Info.plist
+      properties:
+        CFBundleDisplayName: MacroGlass
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "1"
+        LSRequiresIPhoneOS: true
+        NSCameraUsageDescription: "Приложению нужен доступ к камере для макросъемки."
+        NSPhotoLibraryAddUsageDescription: "Приложению нужно разрешение для сохранения макро-фотографий в библиотеку Фото."
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.macroglass.camera

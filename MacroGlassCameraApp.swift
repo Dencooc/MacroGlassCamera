@@ -15,7 +15,7 @@ struct MacroGlassCameraApp: App {
     }
 }
 
-// MARK: - Настройки стиля интерфейса и режимов фокуса
+// MARK: - Модели данных
 
 enum CameraUIStyle: String, CaseIterable, Identifiable {
     case liquidGlass = "Жидкое стекло"
@@ -38,6 +38,18 @@ enum MacroFocusMode: String, CaseIterable, Identifiable {
     case manual = "Ручной"
 
     var id: String { rawValue }
+}
+
+struct CapturedMacroPhoto: Identifiable, Equatable {
+    let id = UUID()
+    let image: UIImage
+    var assetLocalIdentifier: String?
+    let capturedAt: Date
+    let focusInfo: String
+
+    static func == (lhs: CapturedMacroPhoto, rhs: CapturedMacroPhoto) -> Bool {
+        lhs.id == rhs.id && lhs.assetLocalIdentifier == rhs.assetLocalIdentifier
+    }
 }
 
 // MARK: - Адаптивный модификатор стиля (Liquid Glass / Матовый / Прозрачный)
@@ -138,9 +150,13 @@ final class MacroCameraManager: NSObject {
     var activeLensName: String = "Определение камеры..."
     var isTorchOn: Bool = false
     var isCapturing: Bool = false
-    var lastCapturedImage: UIImage?
+    var capturedPhotos: [CapturedMacroPhoto] = []
     var statusMessage: String?
     var cameraAuthorized: Bool = false
+
+    var lastCapturedImage: UIImage? {
+        capturedPhotos.first?.image
+    }
 
     private let sessionQueue = DispatchQueue(label: "com.macroglass.camera.session")
     private let photoOutput = AVCapturePhotoOutput()
@@ -246,7 +262,6 @@ final class MacroCameraManager: NSObject {
             self.activeLensName = lensTitle
         }
 
-        // Применяем стартовый режим фокусировки
         applyFocusMode(focusMode, lensPosition: lensPosition)
     }
 
@@ -346,22 +361,68 @@ final class MacroCameraManager: NSObject {
         }
     }
 
-    private func saveToPhotoLibrary(_ data: Data) {
-        PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] status in
+    /// Сохраняет фото в медиатеку и запоминает localIdentifier, чтобы его можно было удалить из просмотрщика
+    private func saveToPhotoLibrary(_ data: Data, photoID: UUID) {
+        PHPhotoLibrary.requestAuthorization(for: .readWrite) { [weak self] status in
             guard status == .authorized || status == .limited else {
                 DispatchQueue.main.async {
                     self?.statusMessage = "Нет разрешения на сохранение в Фото."
                 }
                 return
             }
+
+            var createdIdentifier: String?
             PHPhotoLibrary.shared().performChanges {
                 let request = PHAssetCreationRequest.forAsset()
                 request.addResource(with: .photo, data: data, options: nil)
+                createdIdentifier = request.placeholderForCreatedAsset?.localIdentifier
             } completionHandler: { success, error in
                 DispatchQueue.main.async {
-                    if !success, let error {
+                    if success, let createdIdentifier,
+                       let idx = self?.capturedPhotos.firstIndex(where: { $0.id == photoID }) {
+                        self?.capturedPhotos[idx].assetLocalIdentifier = createdIdentifier
+                    } else if let error {
                         self?.statusMessage = "Ошибка сохранения: \(error.localizedDescription)"
                     }
+                }
+            }
+        }
+    }
+
+    /// Удаляет снимок из приложения и из медиатеки Фото iOS
+    func deletePhoto(_ photo: CapturedMacroPhoto, completion: @escaping (Bool) -> Void) {
+        guard let localID = photo.assetLocalIdentifier else {
+            capturedPhotos.removeAll { $0.id == photo.id }
+            completion(true)
+            return
+        }
+
+        PHPhotoLibrary.requestAuthorization(for: .readWrite) { [weak self] status in
+            guard status == .authorized || status == .limited else {
+                DispatchQueue.main.async {
+                    self?.capturedPhotos.removeAll { $0.id == photo.id }
+                    completion(true)
+                }
+                return
+            }
+
+            let assets = PHAsset.fetchAssets(withLocalIdentifiers: [localID], options: nil)
+            guard assets.count > 0 else {
+                DispatchQueue.main.async {
+                    self?.capturedPhotos.removeAll { $0.id == photo.id }
+                    completion(true)
+                }
+                return
+            }
+
+            PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.deleteAssets(assets)
+            } completionHandler: { success, _ in
+                DispatchQueue.main.async {
+                    if success {
+                        self?.capturedPhotos.removeAll { $0.id == photo.id }
+                    }
+                    completion(success)
                 }
             }
         }
@@ -390,10 +451,25 @@ extension MacroCameraManager: AVCapturePhotoCaptureDelegate {
         guard let data = photo.fileDataRepresentation(),
               let image = UIImage(data: data) else { return }
 
+        let focusLabel = focusMode == .auto
+            ? "Автофокус"
+            : String(format: "Фокус: %.2f", lensPosition)
+
+        let item = CapturedMacroPhoto(
+            image: image,
+            assetLocalIdentifier: nil,
+            capturedAt: Date(),
+            focusInfo: focusLabel
+        )
+
         DispatchQueue.main.async {
-            self.lastCapturedImage = image
+            self.capturedPhotos.insert(item, at: 0)
+            // Храним в оперативной памяти до 30 последних снимков сессии
+            if self.capturedPhotos.count > 30 {
+                self.capturedPhotos.removeLast()
+            }
         }
-        saveToPhotoLibrary(data)
+        saveToPhotoLibrary(data, photoID: item.id)
     }
 }
 
@@ -446,8 +522,8 @@ struct MacroCameraView: View {
     @State private var camera = MacroCameraManager()
     @AppStorage("macro.ui.style") private var uiStyleRaw: String = CameraUIStyle.liquidGlass.rawValue
     @State private var showSettings = false
+    @State private var showPhotoViewer = false
     @State private var showShutterFlash = false
-    @Namespace private var glassNamespace
 
     private var uiStyle: CameraUIStyle {
         CameraUIStyle(rawValue: uiStyleRaw) ?? .liquidGlass
@@ -455,20 +531,17 @@ struct MacroCameraView: View {
 
     var body: some View {
         ZStack {
-            // Живое превью камеры
             CameraPreviewView(session: camera.session) { devicePoint in
                 camera.focusAt(devicePoint: devicePoint)
             }
             .ignoresSafeArea()
 
-            // Вспышка затвора при съемке
             if showShutterFlash {
                 Color.black.opacity(0.45)
                     .ignoresSafeArea()
                     .transition(.opacity)
             }
 
-            // Слой плавающих пузырей управления
             VStack(spacing: 16) {
                 topBar
 
@@ -483,7 +556,6 @@ struct MacroCameraView: View {
 
                 Spacer()
 
-                // Панель ручного фокуса появляется плавно (морфинг в Liquid Glass)
                 if camera.focusMode == .manual {
                     manualFocusBubble
                         .transition(.scale(scale: 0.92).combined(with: .opacity))
@@ -505,14 +577,16 @@ struct MacroCameraView: View {
             SettingsSheetView(selectedStyleRaw: $uiStyleRaw, camera: camera)
                 .presentationDetents([.medium])
         }
+        .fullScreenCover(isPresented: $showPhotoViewer) {
+            PhotoViewerSheet(camera: camera, uiStyle: uiStyle)
+        }
     }
 
-    // MARK: - Верхняя панель (инфо о макро + фонарик + настройки)
+    // MARK: - Верхняя панель
 
     private var topBar: some View {
         AdaptiveGlassContainer(style: uiStyle, spacing: 14) {
             HStack(spacing: 10) {
-                // Пузырь статуса объектива и МДФ
                 HStack(spacing: 6) {
                     Image(systemName: camera.isMacroSupported ? "camera.macro" : "camera")
                         .foregroundStyle(camera.isMacroSupported ? .yellow : .white)
@@ -533,7 +607,6 @@ struct MacroCameraView: View {
 
                 Spacer()
 
-                // Пузырь мягкой LED-подсветки
                 Button {
                     camera.toggleTorch()
                 } label: {
@@ -549,7 +622,6 @@ struct MacroCameraView: View {
                     tint: camera.isTorchOn ? .yellow : nil
                 )
 
-                // Пузырь настроек стиля интерфейса
                 Button {
                     showSettings = true
                 } label: {
@@ -578,7 +650,6 @@ struct MacroCameraView: View {
             .foregroundStyle(.white)
 
             HStack(spacing: 12) {
-                // Быстрый переход на абсолютный физический минимум (0.0)
                 Button("Макс. близко") {
                     withAnimation(.spring(duration: 0.25)) {
                         camera.setManualLensPosition(0.0)
@@ -626,11 +697,10 @@ struct MacroCameraView: View {
         return String(format: "%.2f", camera.lensPosition)
     }
 
-    // MARK: - Нижняя панель (переключатель Авто/Ручной + кнопка спуска + миниатюра)
+    // MARK: - Нижняя панель
 
     private var bottomControls: some View {
         VStack(spacing: 18) {
-            // Пузырьковый переключатель режима фокусировки
             AdaptiveGlassContainer(style: uiStyle, spacing: 8) {
                 HStack(spacing: 6) {
                     ForEach(MacroFocusMode.allCases) { mode in
@@ -656,26 +726,43 @@ struct MacroCameraView: View {
                 }
             }
 
-            // Нижний ряд: миниатюра последнего кадра + кнопка затвора
             HStack {
-                // Миниатюра последнего снимка
-                Group {
-                    if let img = camera.lastCapturedImage {
-                        Image(uiImage: img)
-                            .resizable()
-                            .scaledToFill()
-                    } else {
-                        Image(systemName: "photo")
-                            .foregroundStyle(.white.opacity(0.7))
+                // Кнопка-миниатюра открывает просмотрщик снятых фото
+                Button {
+                    if !camera.capturedPhotos.isEmpty {
+                        showPhotoViewer = true
+                    }
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Group {
+                            if let img = camera.lastCapturedImage {
+                                Image(uiImage: img)
+                                    .resizable()
+                                    .scaledToFill()
+                            } else {
+                                Image(systemName: "photo")
+                                    .foregroundStyle(.white.opacity(0.7))
+                            }
+                        }
+                        .frame(width: 54, height: 54)
+                        .clipShape(Circle())
+
+                        if camera.capturedPhotos.count > 1 {
+                            Text("\(camera.capturedPhotos.count)")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.yellow, in: Capsule())
+                                .offset(x: 4, y: -4)
+                        }
                     }
                 }
-                .frame(width: 52, height: 52)
-                .clipShape(Circle())
                 .adaptiveCameraGlass(style: uiStyle, in: Circle(), interactive: true)
+                .disabled(camera.capturedPhotos.isEmpty)
 
                 Spacer()
 
-                // Кнопка спуска в виде стеклянного пузыря
                 Button {
                     triggerShutter()
                 } label: {
@@ -694,9 +781,8 @@ struct MacroCameraView: View {
 
                 Spacer()
 
-                // Симметричный отступ под будущую кнопку серии (фокус-стекинг)
                 Color.clear
-                    .frame(width: 52, height: 52)
+                    .frame(width: 54, height: 54)
             }
         }
     }
@@ -711,6 +797,218 @@ struct MacroCameraView: View {
             }
         }
         camera.capturePhoto()
+    }
+}
+
+// MARK: - Просмотрщик снятых фото с зумом и удалением
+
+struct PhotoViewerSheet: View {
+    let camera: MacroCameraManager
+    let uiStyle: CameraUIStyle
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedID: UUID?
+    @State private var isDeleting = false
+
+    private var currentPhoto: CapturedMacroPhoto? {
+        if let selectedID, let found = camera.capturedPhotos.first(where: { $0.id == selectedID }) {
+            return found
+        }
+        return camera.capturedPhotos.first
+    }
+
+    private var currentIndex: Int {
+        guard let currentPhoto else { return 0 }
+        return camera.capturedPhotos.firstIndex(where: { $0.id == currentPhoto.id }) ?? 0
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            if camera.capturedPhotos.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.largeTitle)
+                        .foregroundStyle(.white.opacity(0.6))
+                    Text("Нет снятых фото")
+                        .foregroundStyle(.white.opacity(0.8))
+                }
+            } else {
+                TabView(selection: Binding(
+                    get: { selectedID ?? camera.capturedPhotos.first?.id },
+                    set: { selectedID = $0 }
+                )) {
+                    ForEach(camera.capturedPhotos) { item in
+                        ZoomableMacroImageView(image: item.image)
+                            .tag(Optional(item.id))
+                    }
+                }
+                .tabViewStyle(.page(indexDisplayMode: .never))
+                .ignoresSafeArea()
+            }
+
+            // Плавающие элементы управления просмотрщика
+            VStack {
+                AdaptiveGlassContainer(style: uiStyle, spacing: 12) {
+                    HStack {
+                        Button {
+                            dismiss()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 44, height: 44)
+                        }
+                        .adaptiveCameraGlass(style: uiStyle, in: Circle(), interactive: true)
+
+                        Spacer()
+
+                        if let currentPhoto {
+                            VStack(spacing: 2) {
+                                Text("\(currentIndex + 1) из \(camera.capturedPhotos.count)")
+                                    .font(.caption.weight(.semibold))
+                                Text(currentPhoto.focusInfo)
+                                    .font(.caption2)
+                                    .foregroundStyle(.yellow)
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .adaptiveCameraGlass(style: uiStyle, in: Capsule(), interactive: false)
+                        }
+
+                        Spacer()
+
+                        Color.clear.frame(width: 44, height: 44)
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 12)
+
+                Spacer()
+
+                if let currentPhoto {
+                    AdaptiveGlassContainer(style: uiStyle, spacing: 16) {
+                        HStack(spacing: 16) {
+                            Text("Двойной тап или щипок — зум")
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.8))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .adaptiveCameraGlass(style: uiStyle, in: Capsule(), interactive: false)
+
+                            Spacer()
+
+                            Button {
+                                deleteCurrentPhoto(currentPhoto)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "trash")
+                                    Text("Удалить")
+                                        .font(.subheadline.weight(.semibold))
+                                }
+                                .foregroundStyle(.red)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 11)
+                            }
+                            .adaptiveCameraGlass(
+                                style: uiStyle,
+                                in: Capsule(),
+                                interactive: true,
+                                tint: .red.opacity(0.25)
+                            )
+                            .disabled(isDeleting)
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 24)
+                }
+            }
+        }
+        .onAppear {
+            selectedID = camera.capturedPhotos.first?.id
+        }
+    }
+
+    private func deleteCurrentPhoto(_ photo: CapturedMacroPhoto) {
+        isDeleting = true
+        camera.deletePhoto(photo) { deleted in
+            isDeleting = false
+            if deleted {
+                if camera.capturedPhotos.isEmpty {
+                    dismiss()
+                } else {
+                    selectedID = camera.capturedPhotos.first?.id
+                }
+            }
+        }
+    }
+}
+
+/// Просмотр фото с приближением (щипок и двойной тап) для проверки резкости макро
+struct ZoomableMacroImageView: View {
+    let image: UIImage
+
+    @State private var scale: CGFloat = 1.0
+    @State private var lastScale: CGFloat = 1.0
+    @State private var offset: CGSize = .zero
+    @State private var lastOffset: CGSize = .zero
+
+    var body: some View {
+        GeometryReader { geo in
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFit()
+                .frame(width: geo.size.width, height: geo.size.height)
+                .scaleEffect(scale)
+                .offset(offset)
+                .gesture(
+                    MagnificationGesture()
+                        .onChanged { value in
+                            let next = lastScale * value
+                            scale = min(max(next, 1.0), 6.0)
+                        }
+                        .onEnded { _ in
+                            lastScale = scale
+                            if scale <= 1.02 {
+                                resetZoom()
+                            }
+                        }
+                )
+                .simultaneousGesture(
+                    DragGesture()
+                        .onChanged { value in
+                            guard scale > 1.02 else { return }
+                            offset = CGSize(
+                                width: lastOffset.width + value.translation.width,
+                                height: lastOffset.height + value.translation.height
+                            )
+                        }
+                        .onEnded { _ in
+                            if scale > 1.02 {
+                                lastOffset = offset
+                            }
+                        }
+                )
+                .onTapGesture(count: 2) {
+                    withAnimation(.spring(duration: 0.28)) {
+                        if scale > 1.05 {
+                            resetZoom()
+                        } else {
+                            scale = 3.0
+                            lastScale = 3.0
+                        }
+                    }
+                }
+        }
+    }
+
+    private func resetZoom() {
+        scale = 1.0
+        lastScale = 1.0
+        offset = .zero
+        lastOffset = .zero
     }
 }
 

@@ -2604,13 +2604,17 @@ struct MacroCameraView: View {
             )
             .ignoresSafeArea()
 
-            // Подсветка резкости (Focus Peaking)
+            // Подсветка резкости (Focus Peaking) — строго в границах экрана, чтобы не растягивать ZStack
             if focusPeakingEnabled, let peakingCG = camera.peakingImage {
-                Image(decorative: peakingCG, scale: 1.0)
-                    .resizable()
-                    .scaledToFill()
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
+                GeometryReader { geo in
+                    Image(decorative: peakingCG, scale: 1.0)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
             }
 
             AspectRatioMaskOverlay(aspectRatio: camera.aspectRatio)
@@ -3079,6 +3083,8 @@ struct MacroCameraView: View {
                             .background(camera.stackPointA != nil ? Color.yellow : Color.yellow.opacity(0.22), in: Circle())
                         Text(camera.stackPointA.map { String(format: "%.2f", $0) } ?? "Задать")
                             .font(.caption2.weight(.semibold).monospacedDigit())
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                             .foregroundStyle(.white)
                     }
                     .padding(.horizontal, 10)
@@ -3106,6 +3112,8 @@ struct MacroCameraView: View {
                             .background(camera.stackPointB != nil ? Color.cyan : Color.cyan.opacity(0.22), in: Circle())
                         Text(camera.stackPointB.map { String(format: "%.2f", $0) } ?? "Задать")
                             .font(.caption2.weight(.semibold).monospacedDigit())
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                             .foregroundStyle(.white)
                     }
                     .padding(.horizontal, 10)
@@ -3127,6 +3135,8 @@ struct MacroCameraView: View {
                 } label: {
                     Text("\(camera.stackFrameCount) кадр.")
                         .font(.caption2.weight(.bold).monospacedDigit())
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                         .foregroundStyle(.white)
                         .padding(.horizontal, 10)
                         .frame(height: 36)

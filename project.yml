@@ -12,6 +12,7 @@ targets:
     info:
       path: Info.plist
       properties:
+        NSPhotoLibraryUsageDescription: "Приложению нужен доступ к Фото для просмотра и удаления снятых макро-снимков."
         CFBundleDisplayName: MacroGlass
         CFBundleShortVersionString: "1.0"
         CFBundleVersion: "1"

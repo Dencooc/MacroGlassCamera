@@ -1,0 +1,33 @@
+name: MacroGlassCamera
+options:
+  bundleIdPrefix: com.macroglass
+  deploymentTarget:
+    iOS: "18.0"
+targets:
+  MacroGlassCamera:
+    type: application
+    platform: iOS
+    sources:
+      - path: MacroGlassCameraApp.swift
+      - path: Assets.xcassets
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDevelopmentRegion: ru
+        CFBundleDisplayName: MacroGlass
+        NSCameraUsageDescription: Приложению нужен доступ к камере для макросъемки.
+        NSPhotoLibraryAddUsageDescription: Приложению нужно разрешение для сохранения макро-фотографий в библиотеку Фото.
+        NSPhotoLibraryUsageDescription: Приложению нужен доступ к библиотеке Фото для просмотра и удаления снятых макро-кадров.
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.macroglass.camera
+        PRODUCT_NAME: MacroGlassCamera
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        CODE_SIGN_IDENTITY: ""

@@ -388,16 +388,15 @@ final class MacroCameraManager: NSObject {
     var focusPeakingColor: FocusPeakingColor = .cyan
     var peakingImage: CGImage? = nil
 
-    // Focus Stacking (A -> B серийная съемка + выравнивание Vision + слияние Accelerate)
+    // Focus Stacking (A -> B серийная съемка + выравнивание Vision + Winner-Take-All слияние резкости)
     var isFocusStackMode: Bool = false
-    var stackPointA: Float? = nil
-    var stackPointB: Float? = nil
+    var stackPointA: Float = 0.12
+    var stackPointB: Float = 0.48
     var stackFrameCount: Int = 8
     var stackStage: FocusStackStage = .idle
 
     var canStartFocusStack: Bool {
-        guard let a = stackPointA, let b = stackPointB else { return false }
-        return abs(b - a) >= 0.01 && !stackStage.isActive && !isCapturing && !isSwitchingLens
+        abs(stackPointB - stackPointA) >= 0.02 && !stackStage.isActive && !isCapturing && !isSwitchingLens
     }
 
     var minimumFocusDistanceMM: Int?
@@ -1053,20 +1052,30 @@ final class MacroCameraManager: NSObject {
         }
     }
 
-    // MARK: - Focus Stacking (A -> B) + Выравнивание (Vision) + Слияние резкости (Accelerate)
+    // MARK: - Focus Stacking (A -> B) + Гомографическое выравнивание (Vision) + Резкая склейка (WTA)
 
-    func setStackPointA() {
-        stackPointA = lensPosition
-        if focusMode != .manual {
-            setManualLensPosition(lensPosition)
+    func updateStackPointA(_ pos: Float) {
+        let clamped = min(max(pos, 0.0), 0.98)
+        stackPointA = clamped
+        if stackPointB < clamped + 0.02 {
+            stackPointB = min(1.0, clamped + 0.02)
         }
+        setManualLensPosition(clamped)
     }
 
-    func setStackPointB() {
-        stackPointB = lensPosition
-        if focusMode != .manual {
-            setManualLensPosition(lensPosition)
+    func updateStackPointB(_ pos: Float) {
+        let clamped = min(max(pos, 0.02), 1.0)
+        stackPointB = clamped
+        if stackPointA > clamped - 0.02 {
+            stackPointA = max(0.0, clamped - 0.02)
         }
+        setManualLensPosition(clamped)
+    }
+
+    func resetStackRange() {
+        stackPointA = 0.12
+        stackPointB = 0.48
+        setManualLensPosition(stackPointA)
     }
 
     func cycleStackFrameCount() {
@@ -1091,12 +1100,10 @@ final class MacroCameraManager: NSObject {
     }
 
     func startFocusStackCapture() {
-        guard let a = stackPointA, let b = stackPointB else {
-            statusMessage = "Задайте точки A и B ползунком фокуса."
-            return
-        }
-        guard abs(b - a) >= 0.01 else {
-            statusMessage = "Точки A и B слишком близко — разведите их ползунком."
+        let a = min(stackPointA, stackPointB)
+        let b = max(stackPointA, stackPointB)
+        guard abs(b - a) >= 0.02 else {
+            statusMessage = "Разведите деления A и B на ползунке фокуса."
             return
         }
         guard !isCapturing, !isSwitchingLens, !stackStage.isActive else { return }
@@ -1177,8 +1184,8 @@ final class MacroCameraManager: NSObject {
             if device.isFocusModeSupported(.locked) {
                 device.setFocusModeLocked(lensPosition: targetPos) { [weak self] _ in
                     guard let self else { return }
-                    // Даём приводу объектива 130 мс на физическую стабилизацию линзы
-                    self.sessionQueue.asyncAfter(deadline: .now() + 0.13) { [weak self] in
+                    // 220 мс пауза после достижения позиции, чтобы оптика полностью успокоилась без смаза
+                    self.sessionQueue.asyncAfter(deadline: .now() + 0.22) { [weak self] in
                         guard let self, !self.stackCancelled, self.isCapturingStackSequence else { return }
                         let settings: AVCapturePhotoSettings
                         if self.photoOutput.availablePhotoCodecTypes.contains(.hevc) {
@@ -1192,7 +1199,7 @@ final class MacroCameraManager: NSObject {
                                 settings.maxPhotoDimensions = dims12
                             }
                         }
-                        settings.photoQualityPrioritization = .balanced
+                        settings.photoQualityPrioritization = .quality
                         self.photoOutput.capturePhoto(with: settings, delegate: self)
                     }
                 }
@@ -1210,8 +1217,8 @@ final class MacroCameraManager: NSObject {
         let frames = stackCapturedFrames
         stackCapturedFrames.removeAll()
         let ratio = stackAspectRatioSnapshot
-        let pointA = stackPointA ?? 0
-        let pointB = stackPointB ?? 1
+        let pointA = min(stackPointA, stackPointB)
+        let pointB = max(stackPointA, stackPointB)
         let capturedLoc = locationAuthorized ? currentLocation : nil
         let lensTitle = activeLens.fullTitle(teleZoom: telephotoZoomMultiplier)
         let lensShort = activeLens.shortLabel(teleZoom: telephotoZoomMultiplier)
@@ -1239,7 +1246,6 @@ final class MacroCameraManager: NSObject {
                 return
             }
 
-            // Применяем выбранное соотношение сторон и кодируем в HEIC/JPEG
             guard let rawHEIC = self.encodeImageToHEICOrJPEG(mergedImage) else {
                 DispatchQueue.main.async {
                     self.stackStage = .idle
@@ -1252,7 +1258,6 @@ final class MacroCameraManager: NSObject {
             let finalData = cropped.0
             let finalImage = cropped.1 ?? mergedImage
 
-            // Обрезаем и «До»-кадр под то же соотношение сторон для честного сравнения До/После
             var finalBefore = referenceSingle
             if ratio != .ratio4x3, let refData = self.encodeImageToHEICOrJPEG(referenceSingle) {
                 let refCropped = self.cropHEICDataIfNeeded(refData, to: ratio)
@@ -1298,13 +1303,13 @@ final class MacroCameraManager: NSObject {
     }
 
     private func encodeImageToHEICOrJPEG(_ image: UIImage) -> Data? {
-        guard let cg = image.cgImage else { return image.jpegData(compressionQuality: 0.94) }
+        guard let cg = image.cgImage else { return image.jpegData(compressionQuality: 0.95) }
         let ci = CIImage(cgImage: cg)
         let cs = cg.colorSpace ?? CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
         if let heif = ciContext.heifRepresentation(of: ci, format: .RGBA8, colorSpace: cs, options: [:]) {
             return heif
         }
-        return image.jpegData(compressionQuality: 0.94)
+        return image.jpegData(compressionQuality: 0.95)
     }
 
     private func normalizedCGImage(from image: UIImage, maxLongEdge: CGFloat) -> CGImage? {
@@ -1325,25 +1330,22 @@ final class MacroCameraManager: NSObject {
         return rendered.cgImage
     }
 
-    /// Выравнивает кадры через Vision (гомография / сдвиг) и объединяет резкие области через Лапласиан (Accelerate vImage)
+    /// Гомографическое выравнивание (Vision) + жёсткий Winner-Take-All выбор самого резкого пикселя без мыла и усреднения
     private func alignAndMergeFocusStack(frames: [UIImage]) -> (UIImage, UIImage)? {
         let total = frames.count
         let refIndex = total / 2
-        let maxEdge: CGFloat = 2200
+        let maxEdge: CGFloat = 2400
 
         guard let refCG = normalizedCGImage(from: frames[refIndex], maxLongEdge: maxEdge) else { return nil }
         let width = refCG.width
         let height = refCG.height
         let pixelCount = width * height
         let referenceUIImage = UIImage(cgImage: refCG)
-        let refCI = CIImage(cgImage: refCG)
-        let refExtent = refCI.extent
+        let refExtent = CGRect(x: 0, y: 0, width: width, height: height)
 
-        // Потоковые накопители для слияния резкости (минимум памяти — в RAM только один кадр за раз)
-        var sumR = [Float](repeating: 0, count: pixelCount)
-        var sumG = [Float](repeating: 0, count: pixelCount)
-        var sumB = [Float](repeating: 0, count: pixelCount)
-        var sumW = [Float](repeating: 1e-6, count: pixelCount)
+        // Выходной буфер (берём 100% чёткие пиксели из победившего кадра — никакого размытия от усреднения!)
+        var outBytes = [UInt8](repeating: 255, count: pixelCount * 4)
+        var bestEnergy = [Float](repeating: -1.0, count: pixelCount)
 
         var rgbaBytes = [UInt8](repeating: 0, count: pixelCount * 4)
         var rPlane = [Float](repeating: 0, count: pixelCount)
@@ -1352,39 +1354,43 @@ final class MacroCameraManager: NSObject {
         var lumaPlane = [Float](repeating: 0, count: pixelCount)
         var laplacianPlane = [Float](repeating: 0, count: pixelCount)
         var energyPlane = [Float](repeating: 0, count: pixelCount)
-        var tempW1 = [Float](repeating: 0, count: pixelCount)
-        var weightPlane = [Float](repeating: 0, count: pixelCount)
 
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         var lapKernel: [Float] = [
-            0, -1, 0,
-            -1, 4, -1,
-            0, -1, 0
+            -1, -1, -1,
+            -1,  8, -1,
+            -1, -1, -1
         ]
-        var boxKernel = [Float](repeating: 1.0 / 49.0, count: 49)
+        // 11x11 сглаживание карты резкости: зоны выбора плавные, а сами пиксели остаются на 100% резкими
+        var smoothKernel = [Float](repeating: 1.0 / 121.0, count: 121)
 
-        for i in 0..<total {
+        // Обрабатываем сначала опорный кадр (refIndex), затем остальные
+        var order = [refIndex]
+        for idx in 0..<total where idx != refIndex {
+            order.append(idx)
+        }
+
+        for (step, frameIdx) in order.enumerated() {
             if stackCancelled { return nil }
 
             autoreleasepool {
                 DispatchQueue.main.async {
-                    self.stackStage = .aligning(current: i + 1, total: total)
+                    self.stackStage = .aligning(current: step + 1, total: total)
                 }
 
                 let alignedCG: CGImage
-                if i == refIndex {
+                if frameIdx == refIndex {
                     alignedCG = refCG
-                } else if let srcCG = normalizedCGImage(from: frames[i], maxLongEdge: maxEdge) {
-                    alignedCG = alignFrame(srcCG, toReference: refCG, refExtent: refExtent) ?? srcCG
+                } else if let srcCG = normalizedCGImage(from: frames[frameIdx], maxLongEdge: maxEdge) {
+                    alignedCG = alignFrameHomographic(srcCG, toReference: refCG, refExtent: refExtent) ?? srcCG
                 } else {
                     alignedCG = refCG
                 }
 
                 DispatchQueue.main.async {
-                    self.stackStage = .merging(current: i + 1, total: total)
+                    self.stackStage = .merging(current: step + 1, total: total)
                 }
 
-                // Рендерим выровненный кадр в RGBA8-буфер
                 rgbaBytes.withUnsafeMutableBytes { rawBuf in
                     if let ctx = CGContext(
                         data: rawBuf.baseAddress,
@@ -1399,7 +1405,6 @@ final class MacroCameraManager: NSObject {
                     }
                 }
 
-                // Извлекаем каналы R, G, B и яркость Luma (векторно через vDSP)
                 rgbaBytes.withUnsafeBufferPointer { srcPtr in
                     guard let base = srcPtr.baseAddress else { return }
                     vDSP_vfltu8(base, 4, &rPlane, 1, vDSP_Length(pixelCount))
@@ -1417,7 +1422,7 @@ final class MacroCameraManager: NSObject {
                     vDSP_vsma(bPlane, 1, &cB, lp, 1, lp, 1, vDSP_Length(pixelCount))
                 }
 
-                // 1. Фильтр Лапласа (3x3) -> локальная карта высокочастотной резкости
+                // 1. 8-направленный Лапласиан для точного замера микроконтраста
                 lumaPlane.withUnsafeMutableBufferPointer { lumaPtr in
                     laplacianPlane.withUnsafeMutableBufferPointer { lapPtr in
                         var srcBuf = vImage_Buffer(
@@ -1447,12 +1452,12 @@ final class MacroCameraManager: NSObject {
                     }
                 }
 
-                // 2. Модуль Лапласиана + сглаживание 9x9 для мягких швов без ореолов
                 laplacianPlane.withUnsafeMutableBufferPointer { ptr in
                     guard let p = ptr.baseAddress else { return }
                     vDSP_vabs(p, 1, p, 1, vDSP_Length(pixelCount))
                 }
 
+                // 2. Сглаживание карты резкости 11x11 (без сглаживания самой картинки!)
                 laplacianPlane.withUnsafeMutableBufferPointer { lapPtr in
                     energyPlane.withUnsafeMutableBufferPointer { enPtr in
                         var srcBuf = vImage_Buffer(
@@ -1473,72 +1478,54 @@ final class MacroCameraManager: NSObject {
                             nil,
                             0,
                             0,
-                            &boxKernel,
-                            7,
-                            7,
+                            &smoothKernel,
+                            11,
+                            11,
                             0,
                             vImage_Flags(kvImageEdgeExtend)
                         )
                     }
                 }
 
-                // 3. Возводим энергию резкости в 4-ю степень (w = (energy + 0.05)^4), чтобы побеждал максимально резкий кадр
-                var eps: Float = 0.05
-                vDSP_vsadd(energyPlane, 1, &eps, &tempW1, 1, vDSP_Length(pixelCount))
-                tempW1.withUnsafeMutableBufferPointer { tPtr in
-                    weightPlane.withUnsafeMutableBufferPointer { wPtr in
-                        guard let tp = tPtr.baseAddress, let wp = wPtr.baseAddress else { return }
-                        vDSP_vmul(tp, 1, tp, 1, wp, 1, vDSP_Length(pixelCount))
-                        vDSP_vmul(wp, 1, wp, 1, wp, 1, vDSP_Length(pixelCount))
+                // 3. Winner-Take-All: копируем оригинальный резкий пиксель из самого чёткого кадра
+                let isFirst = (step == 0)
+                energyPlane.withUnsafeBufferPointer { enPtr in
+                    bestEnergy.withUnsafeMutableBufferPointer { bestPtr in
+                        rgbaBytes.withUnsafeBufferPointer { srcPtr in
+                            outBytes.withUnsafeMutableBufferPointer { dstPtr in
+                                guard let ep = enPtr.baseAddress,
+                                      let bp = bestPtr.baseAddress,
+                                      let sp = srcPtr.baseAddress,
+                                      let dp = dstPtr.baseAddress else { return }
+
+                                if isFirst {
+                                    for p in 0..<pixelCount {
+                                        bp[p] = ep[p]
+                                        let o = p * 4
+                                        dp[o] = sp[o]
+                                        dp[o + 1] = sp[o + 1]
+                                        dp[o + 2] = sp[o + 2]
+                                        dp[o + 3] = 255
+                                    }
+                                } else {
+                                    for p in 0..<pixelCount {
+                                        let e = ep[p]
+                                        // Небольшой порог +3%, чтобы не перескакивать на шум в ровном фоне
+                                        if e > bp[p] * 1.03 {
+                                            bp[p] = e
+                                            let o = p * 4
+                                            dp[o] = sp[o]
+                                            dp[o + 1] = sp[o + 1]
+                                            dp[o + 2] = sp[o + 2]
+                                            dp[o + 3] = 255
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-
-                // 4. Накапливаем взвешенный цвет
-                sumR.withUnsafeMutableBufferPointer { ptr in
-                    guard let p = ptr.baseAddress else { return }
-                    vDSP_vma(rPlane, 1, weightPlane, 1, p, 1, p, 1, vDSP_Length(pixelCount))
-                }
-                sumG.withUnsafeMutableBufferPointer { ptr in
-                    guard let p = ptr.baseAddress else { return }
-                    vDSP_vma(gPlane, 1, weightPlane, 1, p, 1, p, 1, vDSP_Length(pixelCount))
-                }
-                sumB.withUnsafeMutableBufferPointer { ptr in
-                    guard let p = ptr.baseAddress else { return }
-                    vDSP_vma(bPlane, 1, weightPlane, 1, p, 1, p, 1, vDSP_Length(pixelCount))
-                }
-                sumW.withUnsafeMutableBufferPointer { ptr in
-                    guard let p = ptr.baseAddress else { return }
-                    vDSP_vadd(p, 1, weightPlane, 1, p, 1, vDSP_Length(pixelCount))
-                }
             }
-        }
-
-        // Нормализация: делим накопленные каналы на сумму весов и собираем итоговый CGImage
-        vDSP_vdiv(sumW, 1, sumR, 1, &rPlane, 1, vDSP_Length(pixelCount))
-        vDSP_vdiv(sumW, 1, sumG, 1, &gPlane, 1, vDSP_Length(pixelCount))
-        vDSP_vdiv(sumW, 1, sumB, 1, &bPlane, 1, vDSP_Length(pixelCount))
-
-        var lo: Float = 0
-        var hi: Float = 255
-        rPlane.withUnsafeMutableBufferPointer { ptr in
-            guard let p = ptr.baseAddress else { return }
-            vDSP_vclip(p, 1, &lo, &hi, p, 1, vDSP_Length(pixelCount))
-        }
-        gPlane.withUnsafeMutableBufferPointer { ptr in
-            guard let p = ptr.baseAddress else { return }
-            vDSP_vclip(p, 1, &lo, &hi, p, 1, vDSP_Length(pixelCount))
-        }
-        bPlane.withUnsafeMutableBufferPointer { ptr in
-            guard let p = ptr.baseAddress else { return }
-            vDSP_vclip(p, 1, &lo, &hi, p, 1, vDSP_Length(pixelCount))
-        }
-
-        var outBytes = [UInt8](repeating: 255, count: pixelCount * 4)
-        outBytes.withUnsafeMutableBufferPointer { dstPtr in
-            guard let base = dstPtr.baseAddress else { return }
-            vDSP_vfixu8(rPlane, 1, base, 4, vDSP_Length(pixelCount))
-            vDSP_vfixu8(gPlane, 1, base.advanced(by: 1), 4, vDSP_Length(pixelCount))
-            vDSP_vfixu8(bPlane, 1, base.advanced(by: 2), 4, vDSP_Length(pixelCount))
         }
 
         let outData = Data(outBytes)
@@ -1562,16 +1549,54 @@ final class MacroCameraManager: NSObject {
         return (UIImage(cgImage: finalCG), referenceUIImage)
     }
 
-    private func alignFrame(_ floatingCG: CGImage, toReference refCG: CGImage, refExtent: CGRect) -> CGImage? {
+    /// Выравнивание с компенсацией сдвига, поворота и дыхания фокуса (масштаба)
+    private func alignFrameHomographic(_ floatingCG: CGImage, toReference refCG: CGImage, refExtent: CGRect) -> CGImage? {
         let handler = VNImageRequestHandler(cgImage: floatingCG, options: [:])
+        let w = Float(refExtent.width)
+        let h = Float(refExtent.height)
 
-        // Сначала пробуем сдвиг (быстро и сверхнадёжно для макро без искажений перспективы)
+        // 1. Гомография (учитывает и сдвиг рук, и изменение масштаба при перефокусировке!)
+        let homoReq = VNHomographicImageRegistrationRequest(targetedCGImage: refCG, options: [:])
+        if (try? handler.perform([homoReq])) != nil,
+           let obs = homoReq.results?.first {
+            let m = obs.warpTransform
+
+            func mapCorner(_ x: Float, _ y: Float) -> CGPoint? {
+                let v = m * SIMD3<Float>(x, y, 1.0)
+                guard abs(v.z) > 1e-4 else { return nil }
+                let nx = CGFloat(v.x / v.z)
+                let ny = CGFloat(v.y / v.z)
+                // Проверка на адекватность трансформации (не более 12% смещения угла)
+                if abs(nx - CGFloat(x)) > refExtent.width * 0.12 || abs(ny - CGFloat(y)) > refExtent.height * 0.12 {
+                    return nil
+                }
+                return CGPoint(x: nx, y: ny)
+            }
+
+            if let bl = mapCorner(0, 0),
+               let br = mapCorner(w, 0),
+               let tl = mapCorner(0, h),
+               let tr = mapCorner(w, h),
+               let filter = CIFilter(name: "CIPerspectiveTransform") {
+                let srcCI = CIImage(cgImage: floatingCG)
+                filter.setValue(srcCI, forKey: kCIInputImageKey)
+                filter.setValue(CIVector(cgPoint: tl), forKey: "inputTopLeft")
+                filter.setValue(CIVector(cgPoint: tr), forKey: "inputTopRight")
+                filter.setValue(CIVector(cgPoint: br), forKey: "inputBottomRight")
+                filter.setValue(CIVector(cgPoint: bl), forKey: "inputBottomLeft")
+                if let warpedCI = filter.outputImage?.clampedToExtent().cropped(to: refExtent),
+                   let warpedCG = ciContext.createCGImage(warpedCI, from: refExtent) {
+                    return warpedCG
+                }
+            }
+        }
+
+        // 2. Запасной вариант: чистый сдвиг (если сцена с минимальной текстурой)
         let transReq = VNTranslationalImageRegistrationRequest(targetedCGImage: refCG, options: [:])
         if (try? handler.perform([transReq])) != nil,
            let obs = transReq.results?.first {
             let t = obs.alignmentTransform
-            // Отсекаем аномальные сдвиги (> 15% кадра), чтобы не испортить стек
-            if abs(t.tx) < refExtent.width * 0.15 && abs(t.ty) < refExtent.height * 0.15 {
+            if abs(t.tx) < refExtent.width * 0.12 && abs(t.ty) < refExtent.height * 0.12 {
                 let ci = CIImage(cgImage: floatingCG)
                     .transformed(by: t)
                     .clampedToExtent()
@@ -2529,6 +2554,119 @@ struct MinimalFocusSlider: View {
     }
 }
 
+// MARK: - Двойной ползунок диапазона фокуса A <-> B для Focus Stacking
+
+struct FocusRangeSlider: View {
+    @Binding var pointA: Float
+    @Binding var pointB: Float
+    let uiStyle: CameraUIStyle
+    let onDragA: (Float) -> Void
+    let onDragB: (Float) -> Void
+    let onDoubleTapReset: () -> Void
+
+    @State private var activeThumb: ActiveThumb? = nil
+
+    private enum ActiveThumb {
+        case a, b
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let inset: CGFloat = 22
+            let trackWidth = max(geo.size.width - inset * 2, 1)
+            let aNorm = CGFloat(min(max(pointA, 0), 1))
+            let bNorm = CGFloat(min(max(pointB, 0), 1))
+            let aX = inset + aNorm * trackWidth
+            let bX = inset + bNorm * trackWidth
+            let loX = min(aX, bX)
+            let hiX = max(aX, bX)
+
+            ZStack(alignment: .leading) {
+                // Базовая дорожка
+                Capsule()
+                    .fill(Color.white.opacity(0.22))
+                    .frame(height: 6)
+                    .padding(.horizontal, inset)
+
+                // Подсвеченный диапазон между A и B
+                Capsule()
+                    .fill(
+                        LinearGradient(
+                            colors: [.yellow, .cyan],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+                    .frame(width: max(hiX - loX, 6), height: 6)
+                    .offset(x: loX)
+
+                // Бегунок A (жёлтый)
+                ZStack {
+                    Circle()
+                        .fill(Color.yellow)
+                        .frame(width: activeThumb == .a ? 32 : 28, height: activeThumb == .a ? 32 : 28)
+                        .shadow(color: .yellow.opacity(0.55), radius: 6)
+                    Text("A")
+                        .font(.caption.weight(.black))
+                        .foregroundStyle(.black)
+                }
+                .position(x: aX, y: geo.size.height / 2)
+
+                // Бегунок B (голубой)
+                ZStack {
+                    Circle()
+                        .fill(Color.cyan)
+                        .frame(width: activeThumb == .b ? 32 : 28, height: activeThumb == .b ? 32 : 28)
+                        .shadow(color: .cyan.opacity(0.55), radius: 6)
+                    Text("B")
+                        .font(.caption.weight(.black))
+                        .foregroundStyle(.black)
+                }
+                .position(x: bX, y: geo.size.height / 2)
+            }
+            .contentShape(Capsule())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { gesture in
+                        let progress = Float(min(max((gesture.location.x - inset) / trackWidth, 0), 1))
+                        if activeThumb == nil {
+                            let distA = abs(gesture.location.x - aX)
+                            let distB = abs(gesture.location.x - bX)
+                            activeThumb = (distA <= distB) ? .a : .b
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        }
+                        switch activeThumb {
+                        case .a:
+                            let clampedA = min(progress, max(pointB - 0.03, 0.0))
+                            pointA = clampedA
+                            onDragA(clampedA)
+                        case .b:
+                            let clampedB = max(progress, min(pointA + 0.03, 1.0))
+                            pointB = clampedB
+                            onDragB(clampedB)
+                        case .none:
+                            break
+                        }
+                    }
+                    .onEnded { _ in
+                        activeThumb = nil
+                    }
+            )
+            .onTapGesture(count: 2) {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                onDoubleTapReset()
+            }
+        }
+        .frame(height: 48)
+        .adaptiveCameraGlass(
+            style: uiStyle,
+            in: Capsule(),
+            interactive: true,
+            tint: .cyan.opacity(0.14)
+        )
+    }
+}
+
 // MARK: - Главный экран камеры
 
 struct MacroCameraView: View {
@@ -2833,8 +2971,13 @@ struct MacroCameraView: View {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         withAnimation(.spring(duration: 0.35, bounce: 0.22)) {
                             camera.isFocusStackMode.toggle()
-                            if camera.isFocusStackMode && !focusPeakingEnabled {
-                                focusPeakingEnabled = true
+                            if camera.isFocusStackMode {
+                                if !focusPeakingEnabled {
+                                    focusPeakingEnabled = true
+                                }
+                                camera.setManualLensPosition(camera.stackPointA)
+                            } else {
+                                camera.resetToContinuousAutoFocus()
                             }
                         }
                     } label: {
@@ -2904,26 +3047,53 @@ struct MacroCameraView: View {
 
             if !isCleanMode {
                 HStack(spacing: 12) {
-                    MinimalFocusSlider(
-                        value: Binding(
-                            get: { camera.lensPosition },
-                            set: { camera.lensPosition = $0 }
-                        ),
-                        isManualActive: camera.focusMode == .manual,
-                        uiStyle: uiStyle,
-                        stackPointA: camera.isFocusStackMode ? camera.stackPointA : nil,
-                        stackPointB: camera.isFocusStackMode ? camera.stackPointB : nil,
-                        onDragChanged: { pos in
-                            collapseBottomMenus()
-                            focusIndicator = nil
-                            camera.setManualLensPosition(pos)
-                        },
-                        onDoubleTapResetAuto: {
-                            withAnimation(.spring(duration: 0.3)) {
-                                camera.resetToContinuousAutoFocus()
+                    if camera.isFocusStackMode {
+                        FocusRangeSlider(
+                            pointA: Binding(
+                                get: { camera.stackPointA },
+                                set: { camera.stackPointA = $0 }
+                            ),
+                            pointB: Binding(
+                                get: { camera.stackPointB },
+                                set: { camera.stackPointB = $0 }
+                            ),
+                            uiStyle: uiStyle,
+                            onDragA: { pos in
+                                collapseBottomMenus()
+                                focusIndicator = nil
+                                camera.updateStackPointA(pos)
+                            },
+                            onDragB: { pos in
+                                collapseBottomMenus()
+                                focusIndicator = nil
+                                camera.updateStackPointB(pos)
+                            },
+                            onDoubleTapReset: {
+                                withAnimation(.spring(duration: 0.3)) {
+                                    camera.resetStackRange()
+                                }
                             }
-                        }
-                    )
+                        )
+                    } else {
+                        MinimalFocusSlider(
+                            value: Binding(
+                                get: { camera.lensPosition },
+                                set: { camera.lensPosition = $0 }
+                            ),
+                            isManualActive: camera.focusMode == .manual,
+                            uiStyle: uiStyle,
+                            onDragChanged: { pos in
+                                collapseBottomMenus()
+                                focusIndicator = nil
+                                camera.setManualLensPosition(pos)
+                            },
+                            onDoubleTapResetAuto: {
+                                withAnimation(.spring(duration: 0.3)) {
+                                    camera.resetToContinuousAutoFocus()
+                                }
+                            }
+                        )
+                    }
 
                     aspectRatioDropletPicker
                 }
@@ -3063,70 +3233,21 @@ struct MacroCameraView: View {
         }
     }
 
-    // MARK: - Панель управления Focus Stacking (Точка A -> Точка B)
+    // MARK: - Компактная панель Focus Stacking (число кадров и Focus Peaking)
 
     private var focusStackControlBar: some View {
         AdaptiveGlassContainer(style: uiStyle, spacing: 8) {
             HStack(spacing: 8) {
-                // Точка A (ближний фокус)
-                Button {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    withAnimation(.spring(duration: 0.25)) {
-                        camera.setStackPointA()
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text("A")
-                            .font(.caption.weight(.heavy))
-                            .foregroundStyle(camera.stackPointA != nil ? .black : .yellow)
-                            .frame(width: 18, height: 18)
-                            .background(camera.stackPointA != nil ? Color.yellow : Color.yellow.opacity(0.22), in: Circle())
-                        Text(camera.stackPointA.map { String(format: "%.2f", $0) } ?? "Задать")
-                            .font(.caption2.weight(.semibold).monospacedDigit())
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                            .foregroundStyle(.white)
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(height: 36)
-                }
-                .adaptiveCameraGlass(
-                    style: uiStyle,
-                    in: Capsule(),
-                    interactive: true,
-                    tint: camera.stackPointA != nil ? .yellow.opacity(0.24) : nil
-                )
+                Text("Тяните A и B на ползунке")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .padding(.horizontal, 12)
+                    .frame(height: 34)
+                    .adaptiveCameraGlass(style: uiStyle, in: Capsule(), interactive: false)
 
-                // Точка B (дальний фокус)
-                Button {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    withAnimation(.spring(duration: 0.25)) {
-                        camera.setStackPointB()
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text("B")
-                            .font(.caption.weight(.heavy))
-                            .foregroundStyle(camera.stackPointB != nil ? .black : .cyan)
-                            .frame(width: 18, height: 18)
-                            .background(camera.stackPointB != nil ? Color.cyan : Color.cyan.opacity(0.22), in: Circle())
-                        Text(camera.stackPointB.map { String(format: "%.2f", $0) } ?? "Задать")
-                            .font(.caption2.weight(.semibold).monospacedDigit())
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                            .foregroundStyle(.white)
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(height: 36)
-                }
-                .adaptiveCameraGlass(
-                    style: uiStyle,
-                    in: Capsule(),
-                    interactive: true,
-                    tint: camera.stackPointB != nil ? .cyan.opacity(0.24) : nil
-                )
-
-                Spacer(minLength: 2)
+                Spacer(minLength: 4)
 
                 // Число кадров в стеке (5 / 8 / 12 / 15)
                 Button {
@@ -3136,12 +3257,11 @@ struct MacroCameraView: View {
                     Text("\(camera.stackFrameCount) кадр.")
                         .font(.caption2.weight(.bold).monospacedDigit())
                         .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
-                        .frame(height: 36)
+                        .foregroundStyle(.cyan)
+                        .padding(.horizontal, 11)
+                        .frame(height: 34)
                 }
-                .adaptiveCameraGlass(style: uiStyle, in: Capsule(), interactive: true)
+                .adaptiveCameraGlass(style: uiStyle, in: Capsule(), interactive: true, tint: .cyan.opacity(0.18))
 
                 // Быстрый переключатель Focus Peaking
                 Button {
@@ -3151,7 +3271,7 @@ struct MacroCameraView: View {
                     Image(systemName: "scope")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(focusPeakingEnabled ? peakingColor.swiftUIColor : .white.opacity(0.75))
-                        .frame(width: 36, height: 36)
+                        .frame(width: 34, height: 34)
                 }
                 .adaptiveCameraGlass(
                     style: uiStyle,

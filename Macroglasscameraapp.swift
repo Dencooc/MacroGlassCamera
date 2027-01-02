@@ -1330,194 +1330,226 @@ final class MacroCameraManager: NSObject {
         return rendered.cgImage
     }
 
-    /// Гомографическое выравнивание (Vision) + жёсткий Winner-Take-All выбор самого резкого пикселя без мыла и усреднения
+    /// Последовательное выравнивание соседних кадров с проверкой MAD + 5-уровневая пирамида Лапласа (PMax)
     private func alignAndMergeFocusStack(frames: [UIImage]) -> (UIImage, UIImage)? {
         let total = frames.count
         let refIndex = total / 2
-        let maxEdge: CGFloat = 2400
+        let maxEdge: CGFloat = 2048
 
-        guard let refCG = normalizedCGImage(from: frames[refIndex], maxLongEdge: maxEdge) else { return nil }
-        let width = refCG.width
-        let height = refCG.height
-        let pixelCount = width * height
-        let referenceUIImage = UIImage(cgImage: refCG)
+        guard let rawRefCG = normalizedCGImage(from: frames[refIndex], maxLongEdge: maxEdge) else { return nil }
+        // Округляем размеры до кратности 16 для чистой 5-уровневой пирамиды Лапласа
+        let width = max(64, (rawRefCG.width / 16) * 16)
+        let height = max(64, (rawRefCG.height / 16) * 16)
         let refExtent = CGRect(x: 0, y: 0, width: width, height: height)
 
-        // Выходной буфер (берём 100% чёткие пиксели из победившего кадра — никакого размытия от усреднения!)
-        var outBytes = [UInt8](repeating: 255, count: pixelCount * 4)
-        var bestEnergy = [Float](repeating: -1.0, count: pixelCount)
+        guard let refCG = renderCGImage(rawRefCG, width: width, height: height) else { return nil }
+        let referenceUIImage = UIImage(cgImage: refCG)
 
-        var rgbaBytes = [UInt8](repeating: 0, count: pixelCount * 4)
-        var rPlane = [Float](repeating: 0, count: pixelCount)
-        var gPlane = [Float](repeating: 0, count: pixelCount)
-        var bPlane = [Float](repeating: 0, count: pixelCount)
-        var lumaPlane = [Float](repeating: 0, count: pixelCount)
-        var laplacianPlane = [Float](repeating: 0, count: pixelCount)
-        var energyPlane = [Float](repeating: 0, count: pixelCount)
+        // Шаг 1: Цепочечное выравнивание соседних кадров от центра (refIndex) к краям с MAD-проверкой
+        var alignedCGs = [CGImage?](repeating: nil, count: total)
+        alignedCGs[refIndex] = refCG
 
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        var lapKernel: [Float] = [
-            -1, -1, -1,
-            -1,  8, -1,
-            -1, -1, -1
-        ]
-        // 11x11 сглаживание карты резкости: зоны выбора плавные, а сами пиксели остаются на 100% резкими
-        var smoothKernel = [Float](repeating: 1.0 / 121.0, count: 121)
-
-        // Обрабатываем сначала опорный кадр (refIndex), затем остальные
-        var order = [refIndex]
-        for idx in 0..<total where idx != refIndex {
-            order.append(idx)
+        var alignDone = 1
+        DispatchQueue.main.async {
+            self.stackStage = .aligning(current: alignDone, total: total)
         }
 
-        for (step, frameIdx) in order.enumerated() {
+        // Вверх от середины: refIndex + 1 ... total - 1
+        if refIndex + 1 < total {
+            for idx in (refIndex + 1)..<total {
+                if stackCancelled { return nil }
+                autoreleasepool {
+                    if let prevCG = alignedCGs[idx - 1],
+                       let srcRaw = normalizedCGImage(from: frames[idx], maxLongEdge: maxEdge),
+                       let srcCG = renderCGImage(srcRaw, width: width, height: height) {
+                        alignedCGs[idx] = alignFrameSafely(srcCG, toTarget: prevCG, extent: refExtent)
+                    }
+                }
+                alignDone += 1
+                DispatchQueue.main.async {
+                    self.stackStage = .aligning(current: alignDone, total: total)
+                }
+            }
+        }
+
+        // Вниз от середины: refIndex - 1 ... 0
+        if refIndex > 0 {
+            for idx in stride(from: refIndex - 1, through: 0, by: -1) {
+                if stackCancelled { return nil }
+                autoreleasepool {
+                    if let nextCG = alignedCGs[idx + 1],
+                       let srcRaw = normalizedCGImage(from: frames[idx], maxLongEdge: maxEdge),
+                       let srcCG = renderCGImage(srcRaw, width: width, height: height) {
+                        alignedCGs[idx] = alignFrameSafely(srcCG, toTarget: nextCG, extent: refExtent)
+                    }
+                }
+                alignDone += 1
+                DispatchQueue.main.async {
+                    self.stackStage = .aligning(current: alignDone, total: total)
+                }
+            }
+        }
+
+        // Шаг 2: 5-уровневая пирамида Лапласа (Burt & Adelson / PMax)
+        // Уровни 0..3 — детали разного масштаба (выбирается максимально резкий кадр),
+        // Уровень 4 — базовый цвет/освещение (плавное усреднение без швов и ореолов).
+        let numLevels = 5
+        var levelSizes: [(Int, Int)] = []
+        var cw = width
+        var ch = height
+        for _ in 0..<numLevels {
+            levelSizes.append((cw, ch))
+            cw /= 2
+            ch /= 2
+        }
+
+        var fusedR = levelSizes.map { [Float](repeating: 0, count: $0.0 * $0.1) }
+        var fusedG = levelSizes.map { [Float](repeating: 0, count: $0.0 * $0.1) }
+        var fusedB = levelSizes.map { [Float](repeating: 0, count: $0.0 * $0.1) }
+        var bestEnergy = levelSizes.dropLast().map { [Float](repeating: -1.0, count: $0.0 * $0.1) }
+
+        var smooth5x5: [Float] = [
+            1,  4,  6,  4, 1,
+            4, 16, 24, 16, 4,
+            6, 24, 36, 24, 6,
+            4, 16, 24, 16, 4,
+            1,  4,  6,  4, 1
+        ].map { $0 / 256.0 }
+
+        var mergedCount = 0
+        for idx in 0..<total {
             if stackCancelled { return nil }
+            guard let frameCG = alignedCGs[idx] else { continue }
+            // Освобождаем ссылку сразу после обработки, чтобы экономить память
+            alignedCGs[idx] = nil
 
             autoreleasepool {
                 DispatchQueue.main.async {
-                    self.stackStage = .aligning(current: step + 1, total: total)
+                    self.stackStage = .merging(current: idx + 1, total: total)
                 }
 
-                let alignedCG: CGImage
-                if frameIdx == refIndex {
-                    alignedCG = refCG
-                } else if let srcCG = normalizedCGImage(from: frames[frameIdx], maxLongEdge: maxEdge) {
-                    alignedCG = alignFrameHomographic(srcCG, toReference: refCG, refExtent: refExtent) ?? srcCG
-                } else {
-                    alignedCG = refCG
+                let (r0, g0, b0) = extractRGBFloatPlanes(from: frameCG, width: width, height: height)
+
+                // Строим пирамиду Гаусса (уровни 0...4)
+                var gR = [r0]
+                var gG = [g0]
+                var gB = [b0]
+                for lv in 0..<(numLevels - 1) {
+                    let (sw, sh) = levelSizes[lv]
+                    let (dw, dh) = levelSizes[lv + 1]
+                    gR.append(scalePlaneF(gR[lv], srcW: sw, srcH: sh, dstW: dw, dstH: dh))
+                    gG.append(scalePlaneF(gG[lv], srcW: sw, srcH: sh, dstW: dw, dstH: dh))
+                    gB.append(scalePlaneF(gB[lv], srcW: sw, srcH: sh, dstW: dw, dstH: dh))
                 }
 
-                DispatchQueue.main.async {
-                    self.stackStage = .merging(current: step + 1, total: total)
-                }
-
-                rgbaBytes.withUnsafeMutableBytes { rawBuf in
-                    if let ctx = CGContext(
-                        data: rawBuf.baseAddress,
-                        width: width,
-                        height: height,
-                        bitsPerComponent: 8,
-                        bytesPerRow: width * 4,
-                        space: colorSpace,
-                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-                    ) {
-                        ctx.draw(alignedCG, in: CGRect(x: 0, y: 0, width: width, height: height))
+                // Базовый уровень 4: плавно накапливаем общий цвет/свет без артефактов границ
+                let baseCount = levelSizes[numLevels - 1].0 * levelSizes[numLevels - 1].1
+                fusedR[numLevels - 1].withUnsafeMutableBufferPointer { dst in
+                    if let dp = dst.baseAddress {
+                        vDSP_vadd(dp, 1, gR[numLevels - 1], 1, dp, 1, vDSP_Length(baseCount))
                     }
                 }
-
-                rgbaBytes.withUnsafeBufferPointer { srcPtr in
-                    guard let base = srcPtr.baseAddress else { return }
-                    vDSP_vfltu8(base, 4, &rPlane, 1, vDSP_Length(pixelCount))
-                    vDSP_vfltu8(base.advanced(by: 1), 4, &gPlane, 1, vDSP_Length(pixelCount))
-                    vDSP_vfltu8(base.advanced(by: 2), 4, &bPlane, 1, vDSP_Length(pixelCount))
-                }
-
-                var cR: Float = 0.299
-                var cG: Float = 0.587
-                var cB: Float = 0.114
-                lumaPlane.withUnsafeMutableBufferPointer { lumaPtr in
-                    guard let lp = lumaPtr.baseAddress else { return }
-                    vDSP_vsmul(rPlane, 1, &cR, lp, 1, vDSP_Length(pixelCount))
-                    vDSP_vsma(gPlane, 1, &cG, lp, 1, lp, 1, vDSP_Length(pixelCount))
-                    vDSP_vsma(bPlane, 1, &cB, lp, 1, lp, 1, vDSP_Length(pixelCount))
-                }
-
-                // 1. 8-направленный Лапласиан для точного замера микроконтраста
-                lumaPlane.withUnsafeMutableBufferPointer { lumaPtr in
-                    laplacianPlane.withUnsafeMutableBufferPointer { lapPtr in
-                        var srcBuf = vImage_Buffer(
-                            data: lumaPtr.baseAddress,
-                            height: vImagePixelCount(height),
-                            width: vImagePixelCount(width),
-                            rowBytes: width * MemoryLayout<Float>.stride
-                        )
-                        var dstBuf = vImage_Buffer(
-                            data: lapPtr.baseAddress,
-                            height: vImagePixelCount(height),
-                            width: vImagePixelCount(width),
-                            rowBytes: width * MemoryLayout<Float>.stride
-                        )
-                        vImageConvolve_PlanarF(
-                            &srcBuf,
-                            &dstBuf,
-                            nil,
-                            0,
-                            0,
-                            &lapKernel,
-                            3,
-                            3,
-                            0,
-                            vImage_Flags(kvImageEdgeExtend)
-                        )
+                fusedG[numLevels - 1].withUnsafeMutableBufferPointer { dst in
+                    if let dp = dst.baseAddress {
+                        vDSP_vadd(dp, 1, gG[numLevels - 1], 1, dp, 1, vDSP_Length(baseCount))
                     }
                 }
-
-                laplacianPlane.withUnsafeMutableBufferPointer { ptr in
-                    guard let p = ptr.baseAddress else { return }
-                    vDSP_vabs(p, 1, p, 1, vDSP_Length(pixelCount))
-                }
-
-                // 2. Сглаживание карты резкости 11x11 (без сглаживания самой картинки!)
-                laplacianPlane.withUnsafeMutableBufferPointer { lapPtr in
-                    energyPlane.withUnsafeMutableBufferPointer { enPtr in
-                        var srcBuf = vImage_Buffer(
-                            data: lapPtr.baseAddress,
-                            height: vImagePixelCount(height),
-                            width: vImagePixelCount(width),
-                            rowBytes: width * MemoryLayout<Float>.stride
-                        )
-                        var dstBuf = vImage_Buffer(
-                            data: enPtr.baseAddress,
-                            height: vImagePixelCount(height),
-                            width: vImagePixelCount(width),
-                            rowBytes: width * MemoryLayout<Float>.stride
-                        )
-                        vImageConvolve_PlanarF(
-                            &srcBuf,
-                            &dstBuf,
-                            nil,
-                            0,
-                            0,
-                            &smoothKernel,
-                            11,
-                            11,
-                            0,
-                            vImage_Flags(kvImageEdgeExtend)
-                        )
+                fusedB[numLevels - 1].withUnsafeMutableBufferPointer { dst in
+                    if let dp = dst.baseAddress {
+                        vDSP_vadd(dp, 1, gB[numLevels - 1], 1, dp, 1, vDSP_Length(baseCount))
                     }
                 }
+                mergedCount += 1
 
-                // 3. Winner-Take-All: копируем оригинальный резкий пиксель из самого чёткого кадра
-                let isFirst = (step == 0)
-                energyPlane.withUnsafeBufferPointer { enPtr in
-                    bestEnergy.withUnsafeMutableBufferPointer { bestPtr in
-                        rgbaBytes.withUnsafeBufferPointer { srcPtr in
-                            outBytes.withUnsafeMutableBufferPointer { dstPtr in
-                                guard let ep = enPtr.baseAddress,
-                                      let bp = bestPtr.baseAddress,
-                                      let sp = srcPtr.baseAddress,
-                                      let dp = dstPtr.baseAddress else { return }
+                // Уровни деталей 0...3: пирамида Лапласа = g[lv] - upsample(g[lv+1])
+                for lv in 0..<(numLevels - 1) {
+                    let (w, h) = levelSizes[lv]
+                    let (nw, nh) = levelSizes[lv + 1]
+                    let count = w * h
 
-                                if isFirst {
-                                    for p in 0..<pixelCount {
-                                        bp[p] = ep[p]
-                                        let o = p * 4
-                                        dp[o] = sp[o]
-                                        dp[o + 1] = sp[o + 1]
-                                        dp[o + 2] = sp[o + 2]
-                                        dp[o + 3] = 255
-                                    }
-                                } else {
-                                    for p in 0..<pixelCount {
-                                        let e = ep[p]
-                                        // Небольшой порог +3%, чтобы не перескакивать на шум в ровном фоне
-                                        if e > bp[p] * 1.03 {
-                                            bp[p] = e
-                                            let o = p * 4
-                                            dp[o] = sp[o]
-                                            dp[o + 1] = sp[o + 1]
-                                            dp[o + 2] = sp[o + 2]
-                                            dp[o + 3] = 255
+                    let upR = scalePlaneF(gR[lv + 1], srcW: nw, srcH: nh, dstW: w, dstH: h)
+                    let upG = scalePlaneF(gG[lv + 1], srcW: nw, srcH: nh, dstW: w, dstH: h)
+                    let upB = scalePlaneF(gB[lv + 1], srcW: nw, srcH: nh, dstW: w, dstH: h)
+
+                    var lapR = [Float](repeating: 0, count: count)
+                    var lapG = [Float](repeating: 0, count: count)
+                    var lapB = [Float](repeating: 0, count: count)
+                    // vDSP_vsub(B, 1, A, 1, C, 1, N) => C = A - B
+                    vDSP_vsub(upR, 1, gR[lv], 1, &lapR, 1, vDSP_Length(count))
+                    vDSP_vsub(upG, 1, gG[lv], 1, &lapG, 1, vDSP_Length(count))
+                    vDSP_vsub(upB, 1, gB[lv], 1, &lapB, 1, vDSP_Length(count))
+
+                    // Энергия резкости на данном масштабе: |Luma(lap)| с лёгким сглаживанием 5x5
+                    var rawEnergy = [Float](repeating: 0, count: count)
+                    var cR: Float = 0.299
+                    var cG: Float = 0.587
+                    var cB: Float = 0.114
+                    rawEnergy.withUnsafeMutableBufferPointer { ePtr in
+                        guard let ep = ePtr.baseAddress else { return }
+                        vDSP_vsmul(lapR, 1, &cR, ep, 1, vDSP_Length(count))
+                        vDSP_vsma(lapG, 1, &cG, ep, 1, ep, 1, vDSP_Length(count))
+                        vDSP_vsma(lapB, 1, &cB, ep, 1, ep, 1, vDSP_Length(count))
+                        vDSP_vabs(ep, 1, ep, 1, vDSP_Length(count))
+                    }
+
+                    var smoothEnergy = [Float](repeating: 0, count: count)
+                    rawEnergy.withUnsafeMutableBufferPointer { sPtr in
+                        smoothEnergy.withUnsafeMutableBufferPointer { dPtr in
+                            var srcBuf = vImage_Buffer(
+                                data: sPtr.baseAddress,
+                                height: vImagePixelCount(h),
+                                width: vImagePixelCount(w),
+                                rowBytes: w * MemoryLayout<Float>.stride
+                            )
+                            var dstBuf = vImage_Buffer(
+                                data: dPtr.baseAddress,
+                                height: vImagePixelCount(h),
+                                width: vImagePixelCount(w),
+                                rowBytes: w * MemoryLayout<Float>.stride
+                            )
+                            vImageConvolve_PlanarF(
+                                &srcBuf,
+                                &dstBuf,
+                                nil,
+                                0,
+                                0,
+                                &smooth5x5,
+                                5,
+                                5,
+                                0,
+                                vImage_Flags(kvImageEdgeExtend)
+                            )
+                        }
+                    }
+
+                    // Выбираем самую резкую деталь этого масштаба для каждого пикселя
+                    smoothEnergy.withUnsafeBufferPointer { enPtr in
+                        bestEnergy[lv].withUnsafeMutableBufferPointer { bestPtr in
+                            lapR.withUnsafeBufferPointer { lrPtr in
+                                lapG.withUnsafeBufferPointer { lgPtr in
+                                    lapB.withUnsafeBufferPointer { lbPtr in
+                                        fusedR[lv].withUnsafeMutableBufferPointer { frPtr in
+                                            fusedG[lv].withUnsafeMutableBufferPointer { fgPtr in
+                                                fusedB[lv].withUnsafeMutableBufferPointer { fbPtr in
+                                                    guard let ep = enPtr.baseAddress,
+                                                          let bp = bestPtr.baseAddress,
+                                                          let lr = lrPtr.baseAddress,
+                                                          let lg = lgPtr.baseAddress,
+                                                          let lb = lbPtr.baseAddress,
+                                                          let fr = frPtr.baseAddress,
+                                                          let fg = fgPtr.baseAddress,
+                                                          let fb = fbPtr.baseAddress else { return }
+                                                    for p in 0..<count {
+                                                        let e = ep[p]
+                                                        if e > bp[p] {
+                                                            bp[p] = e
+                                                            fr[p] = lr[p]
+                                                            fg[p] = lg[p]
+                                                            fb[p] = lb[p]
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1528,6 +1560,52 @@ final class MacroCameraManager: NSObject {
             }
         }
 
+        guard mergedCount > 0 else { return nil }
+
+        // Шаг 3: Сборка (реконструкция) итогового изображения из пирамиды Лапласа
+        var invN = 1.0 / Float(mergedCount)
+        var curR = fusedR[numLevels - 1]
+        var curG = fusedG[numLevels - 1]
+        var curB = fusedB[numLevels - 1]
+        let baseLen = vDSP_Length(curR.count)
+        curR.withUnsafeMutableBufferPointer { if let p = $0.baseAddress { vDSP_vsmul(p, 1, &invN, p, 1, baseLen) } }
+        curG.withUnsafeMutableBufferPointer { if let p = $0.baseAddress { vDSP_vsmul(p, 1, &invN, p, 1, baseLen) } }
+        curB.withUnsafeMutableBufferPointer { if let p = $0.baseAddress { vDSP_vsmul(p, 1, &invN, p, 1, baseLen) } }
+
+        for lv in stride(from: numLevels - 2, through: 0, by: -1) {
+            let (dw, dh) = levelSizes[lv]
+            let (sw, sh) = levelSizes[lv + 1]
+            let count = dw * dh
+
+            var upR = scalePlaneF(curR, srcW: sw, srcH: sh, dstW: dw, dstH: dh)
+            var upG = scalePlaneF(curG, srcW: sw, srcH: sh, dstW: dw, dstH: dh)
+            var upB = scalePlaneF(curB, srcW: sw, srcH: sh, dstW: dw, dstH: dh)
+
+            upR.withUnsafeMutableBufferPointer { if let p = $0.baseAddress { vDSP_vadd(p, 1, fusedR[lv], 1, p, 1, vDSP_Length(count)) } }
+            upG.withUnsafeMutableBufferPointer { if let p = $0.baseAddress { vDSP_vadd(p, 1, fusedG[lv], 1, p, 1, vDSP_Length(count)) } }
+            upB.withUnsafeMutableBufferPointer { if let p = $0.baseAddress { vDSP_vadd(p, 1, fusedB[lv], 1, p, 1, vDSP_Length(count)) } }
+
+            curR = upR
+            curG = upG
+            curB = upB
+        }
+
+        let pixelCount = width * height
+        var lo: Float = 0
+        var hi: Float = 255
+        curR.withUnsafeMutableBufferPointer { if let p = $0.baseAddress { vDSP_vclip(p, 1, &lo, &hi, p, 1, vDSP_Length(pixelCount)) } }
+        curG.withUnsafeMutableBufferPointer { if let p = $0.baseAddress { vDSP_vclip(p, 1, &lo, &hi, p, 1, vDSP_Length(pixelCount)) } }
+        curB.withUnsafeMutableBufferPointer { if let p = $0.baseAddress { vDSP_vclip(p, 1, &lo, &hi, p, 1, vDSP_Length(pixelCount)) } }
+
+        var outBytes = [UInt8](repeating: 255, count: pixelCount * 4)
+        outBytes.withUnsafeMutableBufferPointer { dstPtr in
+            guard let base = dstPtr.baseAddress else { return }
+            vDSP_vfixu8(curR, 1, base, 4, vDSP_Length(pixelCount))
+            vDSP_vfixu8(curG, 1, base.advanced(by: 1), 4, vDSP_Length(pixelCount))
+            vDSP_vfixu8(curB, 1, base.advanced(by: 2), 4, vDSP_Length(pixelCount))
+        }
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
         let outData = Data(outBytes)
         guard let provider = CGDataProvider(data: outData as CFData),
               let finalCG = CGImage(
@@ -1549,64 +1627,157 @@ final class MacroCameraManager: NSObject {
         return (UIImage(cgImage: finalCG), referenceUIImage)
     }
 
-    /// Выравнивание с компенсацией сдвига, поворота и дыхания фокуса (масштаба)
-    private func alignFrameHomographic(_ floatingCG: CGImage, toReference refCG: CGImage, refExtent: CGRect) -> CGImage? {
-        let handler = VNImageRequestHandler(cgImage: floatingCG, options: [:])
-        let w = Float(refExtent.width)
-        let h = Float(refExtent.height)
+    private func renderCGImage(_ image: CGImage, width: Int, height: Int) -> CGImage? {
+        if image.width == width && image.height == height { return image }
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return ctx.makeImage()
+    }
 
-        // 1. Гомография (учитывает и сдвиг рук, и изменение масштаба при перефокусировке!)
-        let homoReq = VNHomographicImageRegistrationRequest(targetedCGImage: refCG, options: [:])
-        if (try? handler.perform([homoReq])) != nil,
-           let obs = homoReq.results?.first {
-            let m = obs.warpTransform
-
-            func mapCorner(_ x: Float, _ y: Float) -> CGPoint? {
-                let v = m * SIMD3<Float>(x, y, 1.0)
-                guard abs(v.z) > 1e-4 else { return nil }
-                let nx = CGFloat(v.x / v.z)
-                let ny = CGFloat(v.y / v.z)
-                // Проверка на адекватность трансформации (не более 12% смещения угла)
-                if abs(nx - CGFloat(x)) > refExtent.width * 0.12 || abs(ny - CGFloat(y)) > refExtent.height * 0.12 {
-                    return nil
-                }
-                return CGPoint(x: nx, y: ny)
-            }
-
-            if let bl = mapCorner(0, 0),
-               let br = mapCorner(w, 0),
-               let tl = mapCorner(0, h),
-               let tr = mapCorner(w, h),
-               let filter = CIFilter(name: "CIPerspectiveTransform") {
-                let srcCI = CIImage(cgImage: floatingCG)
-                filter.setValue(srcCI, forKey: kCIInputImageKey)
-                filter.setValue(CIVector(cgPoint: tl), forKey: "inputTopLeft")
-                filter.setValue(CIVector(cgPoint: tr), forKey: "inputTopRight")
-                filter.setValue(CIVector(cgPoint: br), forKey: "inputBottomRight")
-                filter.setValue(CIVector(cgPoint: bl), forKey: "inputBottomLeft")
-                if let warpedCI = filter.outputImage?.clampedToExtent().cropped(to: refExtent),
-                   let warpedCG = ciContext.createCGImage(warpedCI, from: refExtent) {
-                    return warpedCG
-                }
+    private func extractRGBFloatPlanes(from cgImage: CGImage, width: Int, height: Int) -> ([Float], [Float], [Float]) {
+        let count = width * height
+        var rgba = [UInt8](repeating: 0, count: count * 4)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        rgba.withUnsafeMutableBytes { rawBuf in
+            if let ctx = CGContext(
+                data: rawBuf.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) {
+                ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
             }
         }
+        var r = [Float](repeating: 0, count: count)
+        var g = [Float](repeating: 0, count: count)
+        var b = [Float](repeating: 0, count: count)
+        rgba.withUnsafeBufferPointer { srcPtr in
+            guard let base = srcPtr.baseAddress else { return }
+            vDSP_vfltu8(base, 4, &r, 1, vDSP_Length(count))
+            vDSP_vfltu8(base.advanced(by: 1), 4, &g, 1, vDSP_Length(count))
+            vDSP_vfltu8(base.advanced(by: 2), 4, &b, 1, vDSP_Length(count))
+        }
+        return (r, g, b)
+    }
 
-        // 2. Запасной вариант: чистый сдвиг (если сцена с минимальной текстурой)
-        let transReq = VNTranslationalImageRegistrationRequest(targetedCGImage: refCG, options: [:])
+    private func scalePlaneF(_ src: [Float], srcW: Int, srcH: Int, dstW: Int, dstH: Int) -> [Float] {
+        var srcCopy = src
+        var dst = [Float](repeating: 0, count: dstW * dstH)
+        srcCopy.withUnsafeMutableBufferPointer { sPtr in
+            dst.withUnsafeMutableBufferPointer { dPtr in
+                var srcBuf = vImage_Buffer(
+                    data: sPtr.baseAddress,
+                    height: vImagePixelCount(srcH),
+                    width: vImagePixelCount(srcW),
+                    rowBytes: srcW * MemoryLayout<Float>.stride
+                )
+                var dstBuf = vImage_Buffer(
+                    data: dPtr.baseAddress,
+                    height: vImagePixelCount(dstH),
+                    width: vImagePixelCount(dstW),
+                    rowBytes: dstW * MemoryLayout<Float>.stride
+                )
+                vImageScale_PlanarF(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageHighQualityResampling))
+            }
+        }
+        return dst
+    }
+
+    /// Измеряет среднее расхождение двух кадров на миниатюре 96x96, чтобы принимать только реально улучшающее выравнивание
+    private func alignmentErrorMAD(_ a: CGImage, _ b: CGImage) -> Float {
+        let s = 96
+        let cs = CGColorSpaceCreateDeviceGray()
+        var bufA = [UInt8](repeating: 0, count: s * s)
+        var bufB = [UInt8](repeating: 0, count: s * s)
+        bufA.withUnsafeMutableBytes { raw in
+            if let ctx = CGContext(data: raw.baseAddress, width: s, height: s, bitsPerComponent: 8, bytesPerRow: s, space: cs, bitmapInfo: 0) {
+                ctx.draw(a, in: CGRect(x: 0, y: 0, width: s, height: s))
+            }
+        }
+        bufB.withUnsafeMutableBytes { raw in
+            if let ctx = CGContext(data: raw.baseAddress, width: s, height: s, bitsPerComponent: 8, bytesPerRow: s, space: cs, bitmapInfo: 0) {
+                ctx.draw(b, in: CGRect(x: 0, y: 0, width: s, height: s))
+            }
+        }
+        // Считаем ошибку по центральной 70% области (игнорируя края кадра)
+        var totalDiff: Int = 0
+        var n: Int = 0
+        for y in 14..<(s - 14) {
+            let row = y * s
+            for x in 14..<(s - 14) {
+                totalDiff += abs(Int(bufA[row + x]) - Int(bufB[row + x]))
+                n += 1
+            }
+        }
+        return Float(totalDiff) / Float(max(n, 1))
+    }
+
+    /// Безопасное выравнивание соседнего кадра: проверяет направление трансформации и применяет только если ошибка MAD уменьшилась
+    private func alignFrameSafely(_ floatingCG: CGImage, toTarget targetCG: CGImage, extent: CGRect) -> CGImage {
+        let baselineMAD = alignmentErrorMAD(floatingCG, targetCG)
+        var bestCG = floatingCG
+        var bestMAD = baselineMAD
+
+        let handler = VNImageRequestHandler(cgImage: floatingCG, options: [:])
+        let transReq = VNTranslationalImageRegistrationRequest(targetedCGImage: targetCG, options: [:])
+
         if (try? handler.perform([transReq])) != nil,
            let obs = transReq.results?.first {
             let t = obs.alignmentTransform
-            if abs(t.tx) < refExtent.width * 0.12 && abs(t.ty) < refExtent.height * 0.12 {
-                let ci = CIImage(cgImage: floatingCG)
-                    .transformed(by: t)
-                    .clampedToExtent()
-                    .cropped(to: refExtent)
-                if let warped = ciContext.createCGImage(ci, from: refExtent) {
-                    return warped
+            if abs(t.tx) < extent.width * 0.08 && abs(t.ty) < extent.height * 0.08 {
+                // Проверяем оба направления (t и inverted), оставляя только то, что реально уменьшает расхождение!
+                for candidate in [t, t.inverted()] {
+                    let ci = CIImage(cgImage: floatingCG)
+                        .transformed(by: candidate)
+                        .clampedToExtent()
+                        .cropped(to: extent)
+                    if let warped = ciContext.createCGImage(ci, from: extent) {
+                        let mad = alignmentErrorMAD(warped, targetCG)
+                        if mad < bestMAD * 0.985 {
+                            bestMAD = mad
+                            bestCG = warped
+                        }
+                    }
                 }
             }
         }
-        return nil
+
+        // Компенсация «дыхания фокуса» (легкий масштаб ±3.5% вокруг центра): проверяем, улучшает ли масштаб совпадение
+        let cx = extent.width / 2.0
+        let cy = extent.height / 2.0
+        let scaleCandidates: [CGFloat] = [0.985, 0.992, 0.996, 1.004, 1.008, 1.015]
+        let baseForScale = bestCG
+        for sc in scaleCandidates {
+            let tScale = CGAffineTransform(translationX: cx, y: cy)
+                .scaledBy(x: sc, y: sc)
+                .translatedBy(x: -cx, y: -cy)
+            let ci = CIImage(cgImage: baseForScale)
+                .transformed(by: tScale)
+                .clampedToExtent()
+                .cropped(to: extent)
+            if let scaledCG = ciContext.createCGImage(ci, from: extent) {
+                let mad = alignmentErrorMAD(scaledCG, targetCG)
+                if mad < bestMAD * 0.985 {
+                    bestMAD = mad
+                    bestCG = scaledCG
+                }
+            }
+        }
+
+        return bestCG
     }
 
     private func cropHEICDataIfNeeded(_ data: Data, to ratio: AspectRatioOption) -> (Data, UIImage?) {
